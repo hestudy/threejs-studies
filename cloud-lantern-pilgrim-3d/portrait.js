@@ -81,12 +81,14 @@ function hair(g,m,hero,articulated){
 
   // Bishop frames carry a curved lens section along each guide. Transporting
   // the width axis prevents flips where a curl turns back towards the camera.
+  const nape=articulated?mane:group(mane,'Nape curls')
+  const flyaway=articulated?mane:group(mane,'Outer curls')
   let count=0
   function lock(rows,normal,shade=false){
     const phase=++count*2.4
     let prev,wide,deep,center,w,h
     const at=t=>V(...section(rows,t))
-    const obj=grid(mane,shade?m.hairShade:m.hair,28,54,(u,t)=>{
+    const obj=grid(count<=9?nape:flyaway,shade?m.hairShade:m.hair,28,54,(u,t)=>{
       if(u===0){
         const row=section(rows,t)
         center=V(...row);w=Math.max(.2,row[3]);h=Math.max(.17,row[4])
@@ -172,21 +174,25 @@ function hair(g,m,hero,articulated){
   lock([[1,1056,11,6,6],[-38,1061,26,17,13],[-76,1053,18,20,14],[-105,1056,-2,13,9],[-119,1069,-20,6,5],[-118,1084,-37,.4,.3]],[0,0,1])
   lock([[6,1052,-21,6,5],[34,1073,-39,17,13],[67,1077,-69,16,12],[99,1069,-90,11,8],[117,1069,-102,5,4],[130,1077,-114,.3,.26]],[0,.9,.62])
   if(articulated)return
-  batch(mane)
-  drapeWind(mane,(x,y,z)=>{
-    const radial=smooth((Math.hypot(x,z+26)-80)/96)
-    // Keep front forehead fringe anchored inside the curved porcelain mask shell.
-    const maskSafe=smooth((52-z)/56)
-    const k=radial*(.26+.74*maskSafe)
-    const phase=(-z)*.024+abs(x)*.011+(1065-y)*.012
-    return {
-      phase,
-      gravity:[-x*.024*k, -(hero?22:13)*k, (hero?17:7)*k],
-      drift:[-(hero?18:13)*k, (hero?18:9)*k, -(hero?44:28)*k],
-      wave:[6.5*k, (hero?14:9)*k, (hero?16:11)*k],
-      cross:[(hero?13:16)*k, 5.5*k, 8*k],
-    }
-  },{mass:'light',amp:hero?1.15:.92,speedMul:1.22,lag:.12})
+  for(const layer of [nape,flyaway]){
+    batch(layer)
+    const fine=layer===flyaway
+    drapeWind(layer,(x,y,z,t)=>{
+      // The UV follows the transported guide even when a lock turns
+      // back on itself. Keep the foundation and temple under the pin.
+      const radial=smooth((Math.hypot(x,z+26)-72)/94)
+      const maskSafe=smooth((30-z)/51)
+      const k=radial*maskSafe*smooth(t/.64)*(.4+.6*t)
+      const phase=5.1*t-z*.006+x*.007+(fine?0:.51)
+      return {
+        phase,
+        gravity:[-x*.024*k, -(hero?22:13)*k, (hero?17:7)*k],
+        drift:[-(hero?18:13)*k, (hero?21:13)*k, -(hero?42:32)*k],
+        wave:[7.5*k, (hero?15:10)*k, (hero?15:12)*k],
+        cross:[(hero?15:17)*k, 5.5*k, 8*k],
+      }
+    },{mass:fine?'light':'medium',amp:fine?1.14:.84,speedMul:fine?1.32:1.03,lag:fine?.12:.32})
+  }
 }
 export function tassel(parent,m,x,y,z,mat=m.silkGold,s=1,angle=0){
   const g=group(parent,'Bound silk tassel',x,y,z)

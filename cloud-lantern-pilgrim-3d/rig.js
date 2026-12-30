@@ -6,14 +6,17 @@ import {tunic,sleeve,boot} from './character.js'
 import {portrait} from './portrait.js'
 import {cape} from './cape.js'
 import {staff} from './prop.js'
-import {hand,gripHeight} from './hands.js'
+import {hand,gripHeight,openHandFrame} from './hands.js'
 import {Locomotion} from './motions.js'
 import {WindSimulation} from './physics.js'
 import {actionPhysics} from './cloth-physics.js'
 
 const Q=()=>new T.Quaternion()
-const turn=(x,y=0,z=0,order='YXZ')=>Q().setFromEuler(new T.Euler(x,y,z,order))
-const align=(v,d)=>Q().setFromUnitVectors(v.clone().normalize(),d.clone().normalize())
+const euler=new T.Euler(),from=V(),to=V()
+function turn(out,x,y=0,z=0,order='YXZ'){
+  return out.setFromEuler(euler.set(x,y,z,order))
+}
+const align=(out,v,d)=>out.setFromUnitVectors(from.copy(v).normalize(),to.copy(d).normalize())
 const down=V(0,-1,0),hipY=566,kneeY=306,ankleY=57,ballY=14,ballZ=58
 const thigh=hipY-kneeY,shin=kneeY-ankleY
 const sides=[['L',1],['R',-1]]
@@ -43,7 +46,12 @@ function skeleton(root){
     const shoulder=joint(chest,'shoulder'+id,77*s,52,0)
     const elbow=joint(shoulder,'elbow'+id,49*s,-130,20)
     const wrist=joint(elbow,'wrist'+id,46*s,-151,24)
-    if(s<0)joint(wrist,'fingersR',-14,-44,7)
+    if(s<0){
+      // Pivot on the second/third metacarpal bridge. This places the
+      // hand's collision guide on the thumb side of the resting arc.
+      const mcp=V(-11,49,-.4).applyMatrix4(openHandFrame().setPosition(0,0,0))
+      joint(wrist,'fingersR',-mcp.x,mcp.y,mcp.z)
+    }
     else wrist.position.setLength(192)
   }
   root.updateMatrixWorld(true)
@@ -94,10 +102,12 @@ function legs(root,m,j,skin){
       if(!tread&&part.material===m.sole){
         // Retain the actual support surface including the bevel at the toe.
         const pos=foot.geometry.attributes.position
-        tread=Array.from({length:pos.count},(_,i)=>{
-          const y=pos.getY(i),z=pos.getZ(i)
-          return [y,z,toeWeight(z)]
-        })
+        tread=new Float64Array(3*pos.count)
+        for(let i=0;i<pos.count;i++){
+          tread[3*i]=pos.getY(i)
+          tread[3*i+1]=pos.getZ(i)
+          tread[3*i+2]=toeWeight(pos.getZ(i))
+        }
       }
     }
     const leg=loft(g,m.obsidian,[[79,17,19],[135,20,22],[183,23,26],[238,29,31],
@@ -119,10 +129,14 @@ function arms(root,m,j,skin){
   // complete forearm from the flight socket, never rescale the fingers.
   const socket=V(-42,-23,-8)
   const original=socket.clone().applyMatrix4(gripAxis.matrix).sub(V(121,753,81))
-  const rest=align(original,j.wristL.position).multiply(gripAxis.quaternion)
+  const rest=align(Q(),original,j.wristL.position).multiply(gripAxis.quaternion)
   gripAxis.position.copy(socket).negate().applyQuaternion(rest)
   gripAxis.quaternion.copy(rest)
   j.wristL.add(gripAxis)
+  // Mirror the resting sculpt's transverse axis as a rotation axis.
+  const frame=openHandFrame(),local=V()
+  const curlAxis=V().setFromMatrixColumn(frame,0).multiply(V(1,-1,-1))
+  const intoPalm=frame.invert()
   for(const [id,s] of sides){
     const shoulder=j['shoulder'+id],elbow=j['elbow'+id],wrist=j['wrist'+id]
     const g=group(null,'Bishop sleeve')
@@ -135,7 +149,7 @@ function arms(root,m,j,skin){
     for(const part of meshes(g)){
       if(part.userData.windRig)part.userData.cuff=id
       bind(root,skin,part,[shoulder,elbow,wrist],(x,y,z)=>{
-        const t=forearm(x,y,z),e=smooth((t+74)/126),w=.05*smooth(t/86)
+        const t=forearm(x,y,z),e=smooth((t+74)/126),w=.16*smooth((t-18)/82)
         return [1-e,e-w,w]
       })
     }
@@ -146,11 +160,16 @@ function arms(root,m,j,skin){
       const dist=forearm(x,y,z),end=dist-wrist.position.length()
       const a=.28*smooth((38-dist)/50),w=smooth((end+58)/54)
       if(s>0)return [a,1-a-w,w]
-      const f=smooth((end-32)/32)
+      // Follow the oblique MCP row. The opposed thumb sits on the
+      // radial, palmward side of the web and stays with the wrist.
+      local.set(-x,y,z).applyMatrix4(intoPalm)
+      const ulnar=smooth((local.x+5)/24)
+      const thumb=smooth((-local.x-13)/8)*smooth((local.z-6)/9)*(1-smooth((local.y-60)/10))
+      const f=smooth((local.y-35+7*ulnar)/30)*(1-thumb)
       return [a,1-a-w,w-f,f]
     })
   }
-  return {rest}
+  return {rest,curlAxis}
 }
 
 function clothes(root,m,j){
@@ -178,93 +197,103 @@ function clothes(root,m,j){
 function support(tread,pitch,bend){
   const c=cos(pitch),s=sin(pitch),ct=cos(pitch+bend),st=sin(pitch+bend)
   let low=Infinity
-  for(const [y,z,w] of tread){
+  for(let i=0;i<tread.length;i+=3){
+    const y=tread[i],z=tread[i+1],w=tread[i+2]
     const height=c*(y-ankleY)-s*z+w*((ct-c)*(y-ballY)-(st-s)*(z-ballZ))
     if(height<low)low=height
   }
   return -low
 }
-function twoBone(origin,target,pole,upper,lower){
-  const vector=target.clone().sub(origin),dist=Math.min(vector.length(),upper+lower-.08)
+function twoBone(first,second,origin,target,pole,upper,lower){
+  const vector=second.subVectors(target,origin),dist=Math.min(vector.length(),upper+lower-.08)
   const along=(upper*upper-lower*lower+dist*dist)/(2*dist)
   vector.normalize()
   pole.addScaledVector(vector,-vector.dot(pole)).normalize()
-  const first=vector.clone().multiplyScalar(along).addScaledVector(pole,Math.sqrt(Math.max(0,upper*upper-along*along)))
-  return [first,vector.multiplyScalar(dist).sub(first)]
+  first.copy(vector).multiplyScalar(along).addScaledVector(pole,Math.sqrt(Math.max(0,upper*upper-along*along)))
+  vector.multiplyScalar(dist).sub(first)
 }
 function localRotation(bone,parent,rotation){
   bone.quaternion.copy(parent).invert().multiply(rotation)
 }
-function articulate(j,tread,grip,p){
-  const pelvis=j.pelvis.position,body=turn(p.pelvisPitch,p.yaw,p.bank)
-  j.pelvis.quaternion.copy(body)
-  pelvis.set(p.x,p.y,p.z)
-  const targets=[]
-  for(const [id,s] of sides){
-    const pitch=p['foot'+id],bend=p['toe'+id]
-    const hip=j['hip'+id],offset=hip.position.clone().applyQuaternion(body)
-    const target=V(s*p.width,support(tread,pitch,bend)+p['h'+id],p['z'+id])
-    const dx=p.x+offset.x-target.x,dz=p.z+offset.z-target.z
-    // Limit reach at the pelvis, never lengthen a leg or lift a planted foot.
-    pelvis.y=Math.min(pelvis.y,target.y-offset.y+Math.sqrt((thigh+shin-1.6)**2-dx*dx-dz*dz))
-    targets.push({hip,id,s,offset,target,pitch,bend})
+// Reuse all IK working frames. A stance correction and a shoulder solve
+// share the same scratch limb once the knee rotations have been committed.
+function articulation(j,tread,grip){
+  const body=Q(),waist=Q(),trunk=Q(),neck=Q(),upper=Q(),lower=Q(),tmp=Q(),handle=Q()
+  const pole=V(),first=V(),second=V(),hinge=V(),lateral=V(),origin=V(),targetL=V()
+  const offsetL=V(),up=V(),socket=V(-42,-23,-8),inverseGrip=grip.rest.clone().invert()
+  const targets=sides.map(([id,s])=>({hip:j['hip'+id],id,s,offset:V(),target:V(),pitch:0,bend:0}))
+  return function articulate(p){
+    const pelvis=j.pelvis.position
+    turn(body,p.pelvisPitch,p.yaw,p.bank)
+    j.pelvis.quaternion.copy(body)
+    pelvis.set(p.x,p.y,p.z)
+    for(const leg of targets){
+      const {hip,id,s,offset,target}=leg
+      leg.pitch=p['foot'+id];leg.bend=p['toe'+id]
+      offset.copy(hip.position).applyQuaternion(body)
+      target.set(s*p.width,support(tread,leg.pitch,leg.bend)+p['h'+id],p['z'+id])
+      const dx=p.x+offset.x-target.x,dz=p.z+offset.z-target.z
+      // Limit reach at the pelvis, never lengthen a leg or lift a planted foot.
+      pelvis.y=Math.min(pelvis.y,target.y-offset.y+Math.sqrt((thigh+shin-1.6)**2-dx*dx-dz*dz))
+    }
+    for(const {hip,id,s,offset,target,pitch,bend} of targets){
+      const track=s*p['track'+id]
+      pole.set(sin(track),0,cos(track))
+      twoBone(first,second,offset.add(pelvis),target,pole,thigh,shin)
+      // Transport a shared flexion axis through the knee. In particular the
+      // shin should not spin about its long axis when the heel folds up.
+      hinge.crossVectors(first,second).normalize()
+      align(upper,down,first)
+      lateral.set(1,0,0).applyQuaternion(upper)
+      upper.premultiply(align(tmp,lateral,hinge))
+      align(lower,first,second).multiply(upper)
+      localRotation(hip,body,upper)
+      localRotation(j['knee'+id],upper,lower)
+      localRotation(j['ankle'+id],lower,turn(tmp,pitch,s*p['splay'+id]))
+      j['toe'+id].rotation.x=bend
+    }
+    // World-space spine targets let the eye line settle independently of
+    // pelvic motion. The rib cage and scapulae also translate on inhalation.
+    turn(waist,p.lumbar,p.waistYaw,p.waistRoll)
+    turn(trunk,p.lean,p.twist,p.tilt)
+    turn(neck,p.neckPitch,p.neckYaw,p.neckRoll)
+    j.chest.position.y=64+p.ribs
+    j.neck.position.y=123+p.suspension
+    localRotation(j.spine,body,waist)
+    localRotation(j.chest,waist,trunk)
+    localRotation(j.neck,trunk,neck)
+    localRotation(j.head,neck,turn(tmp,p.nod,p.look,p.tip))
+    j.shoulderR.position.set(-77,52+p.liftR,p.protractR)
+    j.shoulderL.position.set(77,52+p.liftL,p.protractL)
+    turn(upper,p.arm,p.sweep,-p.spread)
+    lower.copy(upper).multiply(turn(tmp,-p.bend,0,p.inward))
+    localRotation(j.shoulderR,trunk,upper)
+    localRotation(j.elbowR,upper,lower)
+    j.wristR.rotation.set(p.wrist,p.pronate,p.deviate)
+    j.fingersR.quaternion.setFromAxisAngle(grip.curlAxis,1.22*p.fingers)
+    const shoulderY=pelvis.y+offsetL.copy(j.spine.position).applyQuaternion(body).y+
+      offsetL.copy(j.chest.position).applyQuaternion(waist).y+offsetL.copy(j.shoulderL.position).applyQuaternion(trunk).y
+    twoBone(first,second,origin,targetL.set(p.reach,p.raise,p.forward),pole.set(p.elbowOut,-1,p.elbowBack),
+      j.elbowL.position.length(),j.wristL.position.length())
+    const lift=align(upper,j.elbowL.position,first),carry=align(lower,j.wristL.position,second)
+    localRotation(j.shoulderL,trunk,lift)
+    localRotation(j.elbowL,lift,carry)
+    // Incline the full-length pole outboard whenever compression lowers the
+    // hand. Solve for the ferrule instead of translating the hand off its grip.
+    let out=p.out
+    turn(handle,p.staff,0,out,'ZXY').multiply(turn(tmp,0,p.hook))
+    up.set(0,gripHeight,0).add(socket).applyQuaternion(handle)
+    const height=shoulderY+first.y+second.y-12
+    // Round the approach to the floor over the last few centimetres. Use
+    // the solved wrist, including any reach limit, as the actual pivot.
+    const gap=height-up.y
+    if(gap<18){
+      const limit=gap< -18?height:up.y-(18-gap)**2/72
+      out+=Math.acos(sat(limit/Math.hypot(up.x,up.y)))-Math.atan2(-up.x,up.y)
+      turn(handle,p.staff,0,out,'ZXY').multiply(turn(tmp,0,p.hook))
+    }
+    localRotation(j.wristL,carry,handle.multiply(inverseGrip))
   }
-  for(const {hip,id,s,offset,target,pitch,bend} of targets){
-    const track=s*p['track'+id],pole=V(sin(track),0,cos(track))
-    const [femur,calf]=twoBone(offset.add(pelvis),target,pole,thigh,shin)
-    // Transport a shared flexion axis through the knee. In particular the
-    // shin should not spin about its long axis when the heel folds up.
-    const hinge=femur.clone().cross(calf).normalize()
-    const upper=align(down,femur)
-    const lateral=V(1,0,0).applyQuaternion(upper)
-    upper.premultiply(align(lateral,hinge))
-    const lower=align(femur,calf).multiply(upper)
-    localRotation(hip,body,upper)
-    localRotation(j['knee'+id],upper,lower)
-    localRotation(j['ankle'+id],lower,turn(pitch,s*p['splay'+id]))
-    j['toe'+id].rotation.x=bend
-  }
-  // World-space spine targets let the eye line settle independently of
-  // pelvic motion. The rib cage and scapulae also translate on inhalation.
-  const waist=turn(p.lumbar,p.waistYaw,p.waistRoll)
-  const trunk=turn(p.lean,p.twist,p.tilt)
-  const neck=turn(p.neckPitch,p.neckYaw,p.neckRoll)
-  j.chest.position.y=64+p.ribs
-  j.neck.position.y=123+p.suspension
-  localRotation(j.spine,body,waist)
-  localRotation(j.chest,waist,trunk)
-  localRotation(j.neck,trunk,neck)
-  localRotation(j.head,neck,turn(p.nod,p.look,p.tip))
-  j.shoulderR.position.set(-77,52+p.liftR,p.protractR)
-  j.shoulderL.position.set(77,52+p.liftL,p.protractL)
-  const upper=turn(p.arm,p.sweep,-p.spread)
-  const lower=upper.clone().multiply(turn(-p.bend,0,p.inward))
-  localRotation(j.shoulderR,trunk,upper)
-  localRotation(j.elbowR,upper,lower)
-  j.wristR.rotation.set(p.wrist,p.pronate,p.deviate)
-  j.fingersR.rotation.set(.74*p.fingers,0,p.fingers)
-  const shoulderY=pelvis.y+j.spine.position.clone().applyQuaternion(body).y+
-    j.chest.position.clone().applyQuaternion(waist).y+j.shoulderL.position.clone().applyQuaternion(trunk).y
-  const [upperL,lowerL]=twoBone(V(),V(p.reach,p.raise,p.forward),V(p.elbowOut,-1,p.elbowBack),
-    j.elbowL.position.length(),j.wristL.position.length())
-  const lift=align(j.elbowL.position,upperL),carry=align(j.wristL.position,lowerL)
-  localRotation(j.shoulderL,trunk,lift)
-  localRotation(j.elbowL,lift,carry)
-  // Incline the full-length pole outboard whenever compression lowers the
-  // hand. Solve for the ferrule instead of translating the hand off its grip.
-  let out=p.out
-  const handle=turn(p.staff,0,out,'ZXY').multiply(turn(0,p.hook))
-  const up=V(0,gripHeight,0).add(V(-42,-23,-8)).applyQuaternion(handle)
-  const height=shoulderY+upperL.y+lowerL.y-12
-  // Round the approach to the floor over the last few centimetres. Use
-  // the solved wrist, including any reach limit, as the actual pivot.
-  const gap=height-up.y
-  if(gap<18){
-    const limit=gap< -18?height:up.y-(18-gap)**2/72
-    out+=Math.acos(sat(limit/Math.hypot(up.x,up.y)))-Math.atan2(-up.x,up.y)
-    handle.copy(turn(p.staff,0,out,'ZXY')).multiply(turn(0,p.hook))
-  }
-  localRotation(j.wristL,carry,handle.clone().multiply(grip.rest.clone().invert()))
 }
 
 export function riggedCharacter(m,action='stand',wind=new WindSimulation('calm')){
@@ -272,16 +301,25 @@ export function riggedCharacter(m,action='stand',wind=new WindSimulation('calm')
   const {joints,skin}=skeleton(root)
   const tread=legs(root,m,joints,skin),grip=arms(root,m,joints,skin)
   const costume=clothes(root,m,joints)
+  const articulate=articulation(joints,tread,grip)
   const motion=new Locomotion(action)
   const simulate=actionPhysics(root,m,joints,costume,wind)
-  function step(dt,display=true){
-    const steps=Math.max(1,Math.ceil(dt*60))
-    for(let i=0;i<steps;i++){
-      const p=motion.step(dt/steps)
-      articulate(joints,tread,grip,p)
-      simulate(p,dt/steps,display&&i===steps-1)
-    }
+  // Keep the phase, socket derivatives and all material history on the
+  // same clock regardless of render cadence. Carry partial ticks forward.
+  const tick=1/60
+  let remainder=0
+  function sample(dt,display){
+    const p=motion.step(dt)
+    articulate(p)
+    simulate(p,dt,display)
   }
-  step(0)
+  function step(dt,display=true){
+    if(!Number.isFinite(dt)||dt<0)return
+    remainder+=dt
+    const steps=Math.floor(remainder/tick+1e-9)
+    remainder-=steps*tick
+    for(let i=0;i<steps;i++)sample(tick,display&&i===steps-1)
+  }
+  sample(0,true)
   return {root,joints,skin,motion,wind,step,play:name=>motion.play(name)}
 }

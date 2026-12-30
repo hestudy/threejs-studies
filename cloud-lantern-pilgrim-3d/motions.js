@@ -10,17 +10,21 @@ const pulse=(x,a,b,c,d)=>wave(x,a,b)*(1-wave(x,c,d))
 
 // Nonuniform, periodic Hermite interpolation. Use the harmonic mean at
 // interior knots to keep flat contacts flat and prevent negative heights.
+const strideSample=new Float64Array(6)
+const slope=(l,r)=>l*r<=0?0:2*l*r/(l+r)
+const offsets=[['L',0],['R',.5]]
 function stride(keys,u){
-  const i=keys.findIndex(k=>k[0]>u)-1
+  let i=0
+  while(keys[i+1][0]<=u)i++
   const a=keys[i],b=keys[i+1],d=b[0]-a[0],f=(u-a[0])/d
   const prev=keys[i-1]||keys.at(-2),next=keys[i+2]||keys[1]
-  const slope=(l,r)=>l*r<=0?0:2*l*r/(l+r)
-  return a.slice(1).map((v,k)=>{
-    const j=k+1,delta=(b[j]-v)/d
+  for(let j=1;j<a.length;j++){
+    const v=a[j],delta=(b[j]-v)/d
     const left=slope((v-prev[j])/(a[0]-prev[0]+(i===0?1:0)),delta)
     const right=slope(delta,(next[j]-b[j])/(next[0]-b[0]+(i+2===keys.length?1:0)))
-    return mix(v,b[j],smooth(f))+d*f*(1-f)*((1-f)*left-f*right)
-  })
+    strideSample[j-1]=mix(v,b[j],smooth(f))+d*f*(1-f)*((1-f)*left-f*right)
+  }
+  return strideSample
 }
 // Phase, sagittal ankle coordinate, sole clearance, instep, toe hinge,
 // toe-out and knee tracking. Stance speed eases only at the two rockers.
@@ -52,7 +56,7 @@ const spring=[[0,539],[.278,493],[.5,519],[.66,554],[.83,566],[1,539]]
 function breathing(u){
   return 2*pulse(u,0,.36,.408,.962)-1
 }
-function rest(u,low){
+function rest(u,low,p){
   const a=tau*u,s=sin(a),c=cos(a)
   const b=breathing(u),shoulders=breathing((u+.959)%1)
   const shift=.83*sin(a-.14)+.17*sin(2*a+.52)
@@ -60,51 +64,49 @@ function rest(u,low){
   // slower sweep for the return to the horizon.
   const glance=pulse(u,.03,.2,.268,.529),away=pulse(u,.53,.741,.785,.992)
   const interest=pulse(u,.085,.263,.33,.626)
-  const p={
-    x:-3+21*shift,y:555.5+3.65*shift**2+1.45*b,z:-4+4.1*c,
-    yaw:-.048-.063*shift,pelvisPitch:.059+.02*sin(a+.7),bank:.056*shift,
-    lumbar:.047-.025*b,waistYaw:-.046-.043*sin(a-.58),waistRoll:.032*sin(a-.55),
-    lean:.04-.036*b+.011*c,twist:-.071+.105*interest-.04*away,tilt:-.055*shift+.012*c,
-    ribs:3*b,suspension:1.45*sin(a-.95),
-    neckPitch:-.012-.033*shoulders+.03*interest,neckYaw:-.082+.19*interest-.097*away,neckRoll:-.03+.032*c,
-    look:-.11+.381*glance-.168*away,nod:-.056+.095*glance-.061*away-.034*sin(a-.62),
-    tip:-.042-.092*interest+.054*away+.029*s,
-    // Right arm FK. Positive arm angles carry the elbow behind the body.
-    arm:.19+.091*sin(a+.46),bend:.32+.105*sin(a-.48),spread:.056+.033*c,
-    sweep:-.066+.057*s,inward:.092+.036*c,wrist:.093+.107*sin(a-1.2),
-    pronate:-.09+.112*cos(a-.85),deviate:.06*sin(2*a-.6),fingers:.145+.109*sin(a-1.49),
-    liftR:4*shoulders-1,liftL:3.4*shoulders+2,protractR:1-4*b,protractL:5-3*b,
-    // Left wrist target in the shoulder's unrotated frame. The offset
-    // elbow pole allows the lifted arm to open without breaking the grip.
-    reach:132-12*shift,raise:-46+8*shoulders+8*interest,forward:155+12*c-8*interest,
-    elbowOut:.43-.14*shift,elbowBack:-.34+.105*c,
-    staff:.154+.067*sin(a-.88),out:.14+.044*c,hook:-1.27+.095*sin(a-1.28),
-    slip:0,beat:0,fold:0,
-    zL:24,hL:0,footL:0,toeL:0,zR:-23,hR:0,footR:0,toeR:0,width:54,
-    splayL:.119,splayR:.157,trackL:.144-.045*shift,trackR:.162+.042*shift
+  p.x=-3+21*shift;p.y=555.5+3.65*shift**2+1.45*b;p.z=-4+4.1*c
+  p.yaw=-.048-.063*shift;p.pelvisPitch=.059+.02*sin(a+.7);p.bank=.056*shift
+  p.lumbar=.047-.025*b;p.waistYaw=-.046-.043*sin(a-.58);p.waistRoll=.032*sin(a-.55)
+  p.lean=.04-.036*b+.011*c;p.twist=-.071+.105*interest-.04*away;p.tilt=-.055*shift+.012*c
+  p.ribs=3*b;p.suspension=1.45*sin(a-.95)
+  p.neckPitch=-.012-.033*shoulders+.03*interest;p.neckYaw=-.082+.19*interest-.097*away;p.neckRoll=-.03+.032*c
+  p.look=-.11+.381*glance-.168*away;p.nod=-.056+.095*glance-.061*away-.034*sin(a-.62)
+  p.tip=-.042-.092*interest+.054*away+.029*s
+  // Right arm FK. Positive arm angles carry the elbow behind the body.
+  p.arm=.19+.091*sin(a+.46);p.bend=.32+.105*sin(a-.48);p.spread=.056+.033*c
+  p.sweep=-.066+.057*s;p.inward=.092+.036*c;p.wrist=.093+.107*sin(a-1.2)
+  p.pronate=-.09+.112*cos(a-.85);p.deviate=.06*sin(2*a-.6);p.fingers=.145+.109*sin(a-1.49)
+  p.liftR=4*shoulders-1;p.liftL=3.4*shoulders+2;p.protractR=1-4*b;p.protractL=5-3*b
+  // Left wrist target in the shoulder's unrotated frame. The offset
+  // elbow pole allows the lifted arm to open without breaking the grip.
+  p.reach=132-12*shift;p.raise=-46+8*shoulders+8*interest;p.forward=155+12*c-8*interest
+  p.elbowOut=.43-.14*shift;p.elbowBack=-.34+.105*c
+  p.staff=.154+.067*sin(a-.88);p.out=.14+.044*c;p.hook=-1.27+.095*sin(a-1.28)
+  p.slip=0;p.beat=0;p.fold=0
+  p.zL=24;p.hL=0;p.footL=0;p.toeL=0;p.zR=-23;p.hR=0;p.footR=0;p.toeR=0;p.width=54
+  p.splayL=.119;p.splayR=.157;p.trackL=.144-.045*shift;p.trackR=.162+.042*shift
+  if(low){
+    p.x=-6+9*shift;p.y=324+3.8*b+1.45*c;p.z=-107+4.6*sin(a-.27);p.fold=1
+    p.yaw=.036+.043*c;p.pelvisPitch=.231+.026*sin(a+.6);p.bank=.024*shift
+    p.zL=21;p.zR=-11;p.width=80;p.splayL=.286;p.splayR=.253;p.trackL=.293+.021*s;p.trackR=.262-.017*s
+    p.footL=.111;p.toeL=-.111;p.footR=.057;p.toeR=-.057
+    p.lumbar=.355-.042*b;p.waistYaw=-.012+.041*cos(a-.41);p.waistRoll=.026*sin(a-.43)
+    p.lean=.436-.045*shoulders;p.twist=-.099+.148*interest-.067*away;p.tilt=-.036*shift+.026*c
+    p.neckPitch=.137-.05*shoulders;p.neckYaw=-.125+.22*interest-.105*away;p.neckRoll=-.054+.039*c
+    p.look=-.18+.44*glance-.193*away;p.nod=-.123+.14*glance-.068*away+.036*sin(a+.64)
+    p.tip=-.119-.049*interest+.087*c
+    p.arm=-.132+.077*shift;p.bend=.88+.088*sin(a-.73);p.spread=.368+.023*c
+    p.sweep=-.06+.046*c;p.inward=.184+.025*s;p.wrist=.291+.107*sin(a-.96)
+    p.pronate=.203+.105*c;p.deviate=.115+.058*sin(a-.34);p.fingers=.147+.078*sin(a-1.33)
+    p.liftL=5+4*shoulders;p.protractR=7-2.5*b;p.protractL=10-3*b
+    p.reach=188-8*shift;p.raise=-68+7*shoulders;p.forward=171+12*cos(a-.46)
+    p.elbowOut=.64+.078*cos(a-.49);p.elbowBack=-.22+.08*s
+    p.staff=.517+.05*sin(a-.91);p.out=.824+.024*c;p.hook=-1.345+.065*sin(a-1.2)
   }
-  if(low)Object.assign(p,{
-    x:-6+9*shift,y:324+3.8*b+1.45*c,z:-107+4.6*sin(a-.27),fold:1,
-    yaw:.036+.043*c,pelvisPitch:.231+.026*sin(a+.6),bank:.024*shift,
-    zL:21,zR:-11,width:80,splayL:.286,splayR:.253,trackL:.293+.021*s,trackR:.262-.017*s,
-    footL:.111,toeL:-.111,footR:.057,toeR:-.057,
-    lumbar:.355-.042*b,waistYaw:-.012+.041*cos(a-.41),waistRoll:.026*sin(a-.43),
-    lean:.436-.045*shoulders,twist:-.099+.148*interest-.067*away,tilt:-.036*shift+.026*c,
-    neckPitch:.137-.05*shoulders,neckYaw:-.125+.22*interest-.105*away,neckRoll:-.054+.039*c,
-    look:-.18+.44*glance-.193*away,nod:-.123+.14*glance-.068*away+.036*sin(a+.64),
-    tip:-.119-.049*interest+.087*c,
-    arm:-.132+.077*shift,bend:.88+.088*sin(a-.73),spread:.368+.023*c,
-    sweep:-.06+.046*c,inward:.184+.025*s,wrist:.291+.107*sin(a-.96),
-    pronate:.203+.105*c,deviate:.115+.058*sin(a-.34),fingers:.147+.078*sin(a-1.33),
-    liftL:5+4*shoulders,protractR:7-2.5*b,protractL:10-3*b,
-    reach:188-8*shift,raise:-68+7*shoulders,forward:171+12*cos(a-.46),
-    elbowOut:.64+.078*cos(a-.49),elbowBack:-.22+.08*s,
-    staff:.517+.05*sin(a-.91),out:.824+.024*c,hook:-1.345+.065*sin(a-1.2)
-  })
   return p
 }
 
-function travel(u,fast){
+function travel(u,fast,p){
   const a=tau*u,step=2*a,side=sin(a+(fast?.47:-.04))
   const [y]=stride(fast?spring:vault,(2*u)%1)
   const load=cos(step-(fast?1.75:1.445))
@@ -112,38 +114,36 @@ function travel(u,fast){
   const pelvis=cos(a+(fast?.83:.16)),thorax=cos(a+(fast?.49:-.177))
   const swing=a+(fast?.618:-.08),front=cos(swing),forearm=cos(swing-.478)
   const carry=cos(swing-.27),weight=cos(step-(fast?2.48:2.12))
-  const p={
-    x:(fast?10:19)*side,y,z:fast?-10+4*drive:-2+2*drive,width:fast?36:42,
-    yaw:-(fast?.219:.138)*pelvis,bank:(fast?.059:.053)*sin(a+(fast?.734:.388)),
-    pelvisPitch:fast?.143+.042*drive:.064+.024*load,
-    lumbar:fast?.247+.047*sin(step-2.32):.081+.026*cos(step-1.91),
-    waistYaw:-(fast?.109:.065)*cos(a+(fast?.542:-.08)),waistRoll:(fast?.029:.035)*side,
-    lean:fast?.328+.051*sin(step-2.72):.081+.025*cos(step-2.38),
-    twist:(fast?.237:.149)*thorax,tilt:-(fast?.067:.043)*sin(a+.065),
-    ribs:(fast?4.7:2.8)*cos(step-(fast?2.12:1.82)),
-    suspension:(fast?5.5:3.1)*cos(step-(fast?2.57:2.05)),
-    neckPitch:fast?.178+.021*sin(step-3.17):.035+.021*cos(step-2.88),
-    neckYaw:-.045+(fast?.114:.075)*cos(a+(fast?.13:-.53)),neckRoll:-.023*sin(a-.38),
-    look:-.061-.041*cos(a-.57),nod:(fast?.044:-.045)+.016*sin(step-3.42),tip:-.024+.018*cos(a-.78),
-    arm:fast?.589-.864*front+.055*sin(2*swing):.151-.556*front+.032*sin(2*swing),
-    bend:fast?1.435+.354*forearm-.105*sin(swing):.392+.164*forearm-.061*sin(swing),
-    spread:fast?.405+.051*sin(swing)-.053*front:.145+.036*sin(swing),
-    sweep:(fast?.109:.101)*thorax,
-    inward:fast?.109+.096*forearm:.122+.081*forearm,
-    wrist:(fast?.016:.048)+.165*sin(swing-.94),pronate:-.059+.137*cos(swing-.89),
-    deviate:.056+.083*sin(2*swing-1.14),fingers:(fast?.421:.106)+.117*cos(swing-1.24),
-    liftR:(fast?6:3)*front-3*weight,liftL:3-(fast?6:3)*carry-3.5*weight,
-    protractR:(fast?11:7)*front,protractL:5-(fast?10:6)*carry,
-    reach:fast?173+18*carry:139+13*carry,
-    raise:fast?-29-38*carry-13*weight:-32-13*carry-7*weight,
-    forward:fast?165-57*carry:166-48*carry,
-    elbowOut:(fast?.58:.45)+.195*sin(swing-.4),elbowBack:-.33-.21*carry,
-    staff:fast?.354-.122*cos(swing-.905)+.046*weight:.296-.109*cos(swing-.734)+.03*weight,
-    out:fast?.429+.035*sin(swing-.79):.265+.059*cos(swing-.89),
-    hook:(fast?-1.416:-1.253)+.139*sin(swing-.671),
-    slip:fast?1:.28,beat:sin(a-.51),fold:0
-  }
-  for(const [id,offset] of [['L',0],['R',.5]]){
+  p.x=(fast?10:19)*side;p.y=y;p.z=fast?-10+4*drive:-2+2*drive;p.width=fast?36:42
+  p.yaw=-(fast?.219:.138)*pelvis;p.bank=(fast?.059:.053)*sin(a+(fast?.734:.388))
+  p.pelvisPitch=fast?.143+.042*drive:.064+.024*load
+  p.lumbar=fast?.247+.047*sin(step-2.32):.081+.026*cos(step-1.91)
+  p.waistYaw=-(fast?.109:.065)*cos(a+(fast?.542:-.08));p.waistRoll=(fast?.029:.035)*side
+  p.lean=fast?.328+.051*sin(step-2.72):.081+.025*cos(step-2.38)
+  p.twist=(fast?.237:.149)*thorax;p.tilt=-(fast?.067:.043)*sin(a+.065)
+  p.ribs=(fast?4.7:2.8)*cos(step-(fast?2.12:1.82))
+  p.suspension=(fast?5.5:3.1)*cos(step-(fast?2.57:2.05))
+  p.neckPitch=fast?.178+.021*sin(step-3.17):.035+.021*cos(step-2.88)
+  p.neckYaw=-.045+(fast?.114:.075)*cos(a+(fast?.13:-.53));p.neckRoll=-.023*sin(a-.38)
+  p.look=-.061-.041*cos(a-.57);p.nod=(fast?.044:-.045)+.016*sin(step-3.42);p.tip=-.024+.018*cos(a-.78)
+  p.arm=fast?.589-.864*front+.055*sin(2*swing):.151-.556*front+.032*sin(2*swing)
+  p.bend=fast?1.435+.354*forearm-.105*sin(swing):.392+.164*forearm-.061*sin(swing)
+  p.spread=fast?.405+.051*sin(swing)-.053*front:.145+.036*sin(swing)
+  p.sweep=(fast?.109:.101)*thorax
+  p.inward=fast?.109+.096*forearm:.122+.081*forearm
+  p.wrist=(fast?.016:.048)+.165*sin(swing-.94);p.pronate=-.059+.137*cos(swing-.89)
+  p.deviate=.056+.083*sin(2*swing-1.14);p.fingers=(fast?.421:.106)+.117*cos(swing-1.24)
+  p.liftR=(fast?6:3)*front-3*weight;p.liftL=3-(fast?6:3)*carry-3.5*weight
+  p.protractR=(fast?11:7)*front;p.protractL=5-(fast?10:6)*carry
+  p.reach=fast?173+18*carry:139+13*carry
+  p.raise=fast?-29-38*carry-13*weight:-32-13*carry-7*weight
+  p.forward=fast?165-57*carry:166-48*carry
+  p.elbowOut=(fast?.58:.45)+.195*sin(swing-.4);p.elbowBack=-.33-.21*carry
+  p.staff=fast?.354-.122*cos(swing-.905)+.046*weight:.296-.109*cos(swing-.734)+.03*weight
+  p.out=fast?.429+.035*sin(swing-.79):.265+.059*cos(swing-.89)
+  p.hook=(fast?-1.416:-1.253)+.139*sin(swing-.671)
+  p.slip=fast?1:.28;p.beat=sin(a-.51);p.fold=0
+  for(const [id,offset] of offsets){
     const [z,h,foot,toe,splay,track]=stride(fast?run:walk,(u+offset)%1)
     p['z'+id]=z;p['h'+id]=h;p['foot'+id]=foot;p['toe'+id]=toe
     p['splay'+id]=splay;p['track'+id]=track
@@ -157,8 +157,8 @@ const release=.223,touch=.737,height=428
 function thrust(t,base,top,duration){
   return mix(base,top,smooth(t))-4*height*duration/(touch-release)*t*t*(1-t)
 }
-function jump(u){
-  const p=rest(0,false)
+function jump(u,p){
+  rest(0,false,p)
   const air=sat((u-release)/(touch-release)),flight=4*air*(1-air)
   const gather=pulse(u,0,.128,.128,release),land=pulse(u,touch,.807,.807,.988)
   const compress=gather+land
@@ -238,10 +238,10 @@ function jump(u){
   p.hook+=.177*lift+.107*float-.131*settle
   return p
 }
-function pose(action,u){
-  if(gait(action))return travel(u,action==='run')
-  if(action==='jump')return jump(u)
-  return rest(u,action==='crouch')
+function pose(action,u,p){
+  if(gait(action))return travel(u,action==='run',p)
+  if(action==='jump')return jump(u,p)
+  return rest(u,action==='crouch',p)
 }
 
 // The feet and pelvis transfer weight together. The ribs, hands and gaze
@@ -255,7 +255,11 @@ export class Locomotion {
   constructor(action='stand'){
     this.action=actions.includes(action)?action:'stand'
     this.phase=0
-    this.value=pose(this.action,0)
+    // Alternate two pose buffers. Only an interrupted cross-fade needs
+    // persistent snapshots of the previous channel values.
+    this.value=pose(this.action,0,{})
+    this.spare={}
+    this.outgoing={}
   }
   play(action){
     if(!actions.includes(action)||this.action===action)return
@@ -271,27 +275,28 @@ export class Locomotion {
     // actual samples instead of snapping to the outgoing clip's phase.
     const coast=!wait&&(this.fade||(from==='jump'&&this.phase<release))
     this.fade={from:pending?'jump':from,u:pending?this.fade.u:this.phase,cycle,t:0,length,wait,
-      held:coast?this.value:null,previous:this.previous,dt:this.dt}
+      held:coast?{...this.value}:null,previous:coast&&this.previous?{...this.previous}:null,dt:this.dt}
     if(!cycle)this.phase=0
     this.action=action
   }
   step(dt){
     const f=this.fade,action=this.action
-    if(dt>0){this.previous=this.value;this.dt=dt}
+    const out=dt>0?this.spare:this.value
+    if(dt>0){this.spare=this.previous=this.value;this.dt=dt}
     if(f?.wait>0){
       const airborne=Math.min(f.wait,dt)
       f.wait-=airborne
       f.u+=airborne/durations.jump
       dt-=airborne
-      if(dt<=0)return this.value=jump(f.u)
+      if(dt<=0)return this.value=jump(f.u,out)
     }
     let rate=1/durations[action]
     if(f?.cycle)rate=mix(1/durations[f.from],rate,smooth((f.t+.5*dt)/f.length))
     this.phase=(this.phase+dt*rate)%1
-    const next=pose(action,this.phase)
+    const next=pose(action,this.phase,out)
     if(f){
       f.u=f.cycle?this.phase:f.from==='jump'?Math.min(1,f.u+dt/durations.jump):(f.u+dt/durations[f.from])%1
-      const src=f.held||pose(f.from,f.u),t=(f.t+=dt)/f.length
+      const src=f.held||pose(f.from,f.u,this.outgoing),t=(f.t+=dt)/f.length
       const drift=f.held&&f.previous ? .048*(1-Math.exp(-f.t/.048))/f.dt:0
       for(const k in next){
         const lag=delay[k]||0

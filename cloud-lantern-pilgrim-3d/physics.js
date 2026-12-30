@@ -20,6 +20,8 @@ const MASS_PROFILES={
   heavy: {stiff:6.6,  damp:2.45, gain:.86,  gravityGain:1.18, waveGain:.88,  crossGain:.86,  speedMul:.84},
 }
 
+const massKeys=Object.keys(MASS_PROFILES)
+
 function spring(st,target,stiff,damp,dt){
   const acc=(target-st.x)*stiff-st.v*damp
   st.v+=acc*dt
@@ -29,28 +31,8 @@ function spring(st,target,stiff,damp,dt){
 export class WindSimulation{
   constructor(preset='breeze'){
     this.presetName=WIND_PRESETS[preset]?preset:'breeze'
-    this.time=0
-    this.gustEnergy=0
-    this.gustVel=0
-    this.dirAngle=0
-    this.windLevel=WIND_PRESETS[this.presetName].base
-    this.crossLevel=0
-    this.wavePhase=0
-    this.hoverY=0
-    this.hoverVel=0
-    this.hoverAcc=0
     this.layers={}
-    for(const key of Object.keys(MASS_PROFILES)){
-      const p=WIND_PRESETS[this.presetName]
-      this.layers[key]={
-        drift:{x:p.base*MASS_PROFILES[key].gain,v:0},
-        gravity:{x:p.gravityBias*MASS_PROFILES[key].gravityGain,v:0},
-        cross:{x:0,v:0},
-        waveAmp:{x:p.waveBase*MASS_PROFILES[key].waveGain,v:0},
-        phase:0,
-      }
-    }
-    this.pendulums=new WeakMap()
+    this.weightsBuffer={gravity:0,drift:0,waveCos:0,waveSin:0,cross:0,phase:0}
     this.reset(this.presetName)
   }
 
@@ -106,9 +88,8 @@ export class WindSimulation{
   }
 
   step(dt){
-    const clamped=Math.min(.05,Math.max(0,dt))
-    if(clamped<=0)return
-    const sub=4,h=clamped/sub
+    if(!(dt>0&&Number.isFinite(dt)))return
+    const sub=Math.ceil(dt*240),h=dt/sub
     const p=WIND_PRESETS[this.presetName]
     for(let s=0;s<sub;s++){
       this.time+=h
@@ -131,14 +112,13 @@ export class WindSimulation{
       this.crossLevel=mix(this.crossLevel,targetCross,Math.min(1,h*4.5))
 
       // Hover acceleration used to couple lantern & tassel inertia.
-      const prevVel=this.hoverVel
       this.hoverY=sin(t*1.41)
       this.hoverVel=1.41*cos(t*1.41)
-      this.hoverAcc=(this.hoverVel-prevVel)/h
+      this.hoverAcc=-1.41*1.41*this.hoverY
 
       // Update differential-mass cloth/hair spring responders.
-      for(const [key,prof] of Object.entries(MASS_PROFILES)){
-        const layer=this.layers[key]
+      for(const key of massKeys){
+        const prof=MASS_PROFILES[key],layer=this.layers[key]
         const wTarget=targetWind*prof.gain
         // Stronger wind lifts cloth against gravity; calm wind lets gravity pull deep.
         const gTarget=Math.max(-.48,Math.min(1.15,(p.gravityBias+.22*(1-sat(targetWind))-.52*Math.max(0,targetWind-.35))*prof.gravityGain))
@@ -154,7 +134,7 @@ export class WindSimulation{
   }
 
   // Deterministically simulate from rest to target timestamp (for render / video capture).
-  simulateTo(seconds,preset=this.presetName,gustEvents=[]){
+  simulateTo(seconds,preset=this.presetName,gustEvents=[],onStep){
     this.reset(preset)
     const fps=60,total=Math.max(0,Math.round(seconds*fps))
     const fired=new Set()
@@ -167,13 +147,14 @@ export class WindSimulation{
         }
       }
       this.step(1/fps)
+      onStep?.(1/fps)
     }
   }
 
   // Evaluate shared morph weights for a given mass class & phase lag.
   // Softly saturate linear morph channels with tanh so strong gusts bend smoothly
   // without linear polygon over-stretching or limb clipping.
-  weights(spec){
+  weights(spec,out={}){
     const mass=spec.mass||'medium'
     const layer=this.layers[mass]||this.layers.medium
     const ampScale=spec.amp??1
@@ -181,56 +162,68 @@ export class WindSimulation{
     const driftScale=spec.driftScale??1
     const crossScale=spec.crossScale??1
     const phase=layer.phase*(spec.speedMul??1)-(spec.lag??0)
+    // Velocity of the mass response adds a brief ripple at the leading
+    // edge of a gust. This vanishes in the authored static drape.
+    const puff=Math.tanh(layer.drift.v*.48)
     const rawDrift=layer.drift.x*driftScale
     const drift=1.32*Math.tanh(rawDrift/1.32)
     const gravity=Math.max(-.46,Math.min(1.08,layer.gravity.x*gravScale))
-    const wAmp=1.35*Math.tanh((layer.waveAmp.x*ampScale)/1.35)
-    const cross=1.18*Math.tanh((layer.cross.x*crossScale)/1.18)
-    return {
-      gravity,
-      drift,
-      waveCos:wAmp*cos(phase),
-      waveSin:wAmp*sin(phase),
-      cross,
-      phase,
-    }
+    const wAmp=1.35*Math.tanh((layer.waveAmp.x*ampScale+.21*abs(puff))/1.35)
+    const cross=1.18*Math.tanh(((layer.cross.x+.095*this.dirAngle*layer.drift.x)*crossScale)/1.18)
+    out.gravity=gravity
+    out.drift=drift
+    out.waveCos=wAmp*cos(phase)
+    out.waveSin=wAmp*sin(phase)
+    out.cross=cross
+    out.phase=phase
+    return out
   }
 
   applyMorph(obj){
     const spec=obj.userData.windRig
     if(!spec||!obj.morphTargetInfluences||obj.morphTargetInfluences.length<5)return
-    const w=this.weights(spec)
+    const w=this.weights(spec,this.weightsBuffer)
     obj.morphTargetInfluences[0]=w.gravity
     obj.morphTargetInfluences[1]=w.drift
     obj.morphTargetInfluences[2]=w.waveCos
     obj.morphTargetInfluences[3]=w.waveSin
     obj.morphTargetInfluences[4]=w.cross
+    if(spec.bloom)obj.morphTargetInfluences[5]=.36*w.drift+.19*w.waveSin
+    if(spec.flutter){
+      const lip=this.weights(spec.flutter,this.weightsBuffer)
+      obj.morphTargetInfluences[5]=lip.waveCos
+      obj.morphTargetInfluences[6]=lip.waveSin
+    }
   }
 
-  applyAnchor(obj){
+  applyAnchor(obj,dt=1/60){
     const a=obj.userData.anchorField
     if(!a)return
-    const w=this.weights(a)
+    const w=this.weights(a,this.weightsBuffer)
     const s=sin(a.phase),c=cos(a.phase)
     const waveScalar=w.waveCos*c+w.waveSin*s
     const dx=w.gravity*a.gravity[0]+w.drift*a.drift[0]+waveScalar*a.wave[0]+w.cross*a.cross[0]
     const dy=w.gravity*a.gravity[1]+w.drift*a.drift[1]+waveScalar*a.wave[1]+w.cross*a.cross[1]
     const dz=w.gravity*a.gravity[2]+w.drift*a.drift[2]+waveScalar*a.wave[2]+w.cross*a.cross[2]
-    obj.position.set(a.rest[0]+dx,a.rest[1]+dy,a.rest[2]+dz)
+    // Sample actual acceleration, independent of draw rate. Seed the
+    // history from the first two samples to avoid a launch on view changes.
+    const data=obj.userData
+    const x=a.rest[0]+dx,z=a.rest[2]+dz
+    if(dt>0){
+      const vx=(x-obj.position.x)/dt,vz=(z-obj.position.z)/dt
+      const blend=1-Math.exp(-dt*20)
+      const ready=data._vx!==undefined
+      data._ax=mix(data._ax||0,ready?(vx-data._vx)/dt:0,blend)
+      data._az=mix(data._az||0,ready?(vz-data._vz)/dt:0,blend)
+      if(data._sampled){data._vx=vx;data._vz=vz}
+      data._sampled=true
+    }
+    obj.position.set(x,a.rest[1]+dy,z)
     if(a.baseRot){
       const pitch=(a.tiltX??0)*(dz*-.0032+dy*.0018)
       const yaw=(a.tiltY??0)*(dx*.0026)
       obj.rotation.set(a.baseRot[0]+pitch,a.baseRot[1]+yaw,a.baseRot[2])
     }
-    // Store anchor velocity estimate so attached child pendulums feel genuine inertial whip.
-    if(obj.userData._prevPos){
-      obj.userData._velX=obj.position.x-obj.userData._prevPos[0]
-      obj.userData._velY=obj.position.y-obj.userData._prevPos[1]
-      obj.userData._velZ=obj.position.z-obj.userData._prevPos[2]
-    }else{
-      obj.userData._velX=0;obj.userData._velY=0;obj.userData._velZ=0
-    }
-    obj.userData._prevPos=[obj.position.x,obj.position.y,obj.position.z]
   }
 
   applyPendulum(obj,dt,staticMode=false){
@@ -252,19 +245,19 @@ export class WindSimulation{
       obj.rotation.z=restZ+Math.max(-(p.maxZ??.45),Math.min(p.maxZ??.45,tiltZ))
       return
     }
-    const clamped=Math.min(.05,Math.max(.001,dt))
-    const sub=4,h=clamped/sub
+    if(!(dt>0&&Number.isFinite(dt)))return
+    const sub=Math.ceil(dt*240),h=dt/sub
     const omegaSq=p.omegaSq??14.5
     const damp=p.damp??1.65
     const parent=obj.parent
-    const axIn=parent?.userData?._velX??0
-    const azIn=parent?.userData?._velZ??0
+    const axIn=Math.tanh((parent?.userData._ax??0)/440)
+    const azIn=Math.tanh((parent?.userData._az??0)/440)
     const t=this.time
     const flutter=sin(t*(p.flutterFreq??3.3)+(p.seed??0))*.5+.5*cos(t*(p.flutterFreq??3.3)*1.61+(p.seed??0)*2.1)
     const cross=this.crossLevel
     const wLevel=this.windLevel+this.gustEnergy*.85
-    const torqueX=(p.windX??0)*wLevel*(1+.35*flutter)+(p.crossX??0)*cross+(p.inertia??0)*(-azIn*2.2+this.hoverAcc*.018)
-    const torqueZ=(p.windZ??0)*wLevel*(1+.35*flutter)+(p.crossZ??0)*cross+(p.inertia??0)*(axIn*2.2-this.hoverAcc*.014)
+    const torqueX=(p.windX??0)*wLevel*(1+.35*flutter)+(p.crossX??0)*cross+(p.inertia??0)*(azIn*2.6+this.hoverAcc*.018)
+    const torqueZ=(p.windZ??0)*wLevel*(1+.35*flutter)+(p.crossZ??0)*cross+(p.inertia??0)*(-axIn*2.6-this.hoverAcc*.014)
     const torqueY=(p.twist??0)*(cross*.8+wLevel*.25*sin(t*1.7+(p.seed??0)))
 
     for(let s=0;s<sub;s++){

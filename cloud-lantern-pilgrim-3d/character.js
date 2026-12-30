@@ -12,7 +12,7 @@ function skirtField(x,y,z,hero,upper){
   const kneeGuard=hero?1-.86*Math.exp(-(((ang-.51)/.74)**2)):(z>6?.22:1)
   const backBoost=z<0?1.15:.45
   const tierScale=upper?.82:1.08
-  const phase=(670-y)*.024+(-z)*.008+ang*1.4-(upper?0:.35)
+  const phase=(670-y)*.024+(-z)*.008+ang*2+.47*sin(ang)-(upper?0:.35)
   return {
     phase,
     gravity:[
@@ -275,18 +275,24 @@ export function sleeve(g,m,hero,s,articulated=false){
   }
   batch(cloth)
   drapeWind(cloth,(x,y,z)=>{
-    const dist=Math.hypot(x-shoulder.x,y-shoulder.y,z-shoulder.z)/armLen
-    const loose=smooth((dist-.56)/.52)
-    const k=loose*loose
+    // Axial distance, not radius, controls freedom. The lower facing
+    // gathers again on approach to the wrist. Pipe and fabric share the
+    // same radial displacement, so inflation cannot split their seam.
+    const along=(x-cuff.x)*dir.x+(y-cuff.y)*dir.y+(z-cuff.z)*dir.z
+    const dist=1+along/armLen
+    const loose=smooth((dist-.47)/.56)
+    const k=loose*loose*(1-.91*smooth((along-9)/44))
+    const bloom=.112*k
     const phase=dist*4.8+(-z)*.012
     return {
       phase,
+      bloom:[bloom*(x-cuff.x-along*dir.x),bloom*(y-cuff.y-along*dir.y),bloom*(z-cuff.z-along*dir.z)],
       gravity:[0, -(hero?9:5)*k, 0],
       drift:[-(hero?9:5)*k, (hero?4:2)*k, -(hero?14:9)*k],
       wave:[3.5*k, 5*k, 6*k],
       cross:[6*k, 2.5*k, 3*k],
     }
-  },{mass:'medium',amp:.9,speedMul:1.08,lag:.15})
+  },{mass:'medium',amp:.9,speedMul:1.08,lag:.15,bloom:true})
 }
 function arms(parent,m,hero){
   for(const s of [-1,1]){

@@ -208,16 +208,26 @@ export function drapeWind(root,field,spec={}){
     const mWaveC=new T.Float32BufferAttribute(new Float32Array(count*3),3)
     const mWaveS=new T.Float32BufferAttribute(new Float32Array(count*3),3)
     const mCross=new T.Float32BufferAttribute(new Float32Array(count*3),3)
+    const bloom=spec.bloom?mCross.clone():null
+    const flutter=spec.flutter?[mCross.clone(),mCross.clone()]:null
     for(let i=0;i<count;i++){
-      const r=field(pos.getX(i),pos.getY(i),pos.getZ(i))
+      const r=field(pos.getX(i),pos.getY(i),pos.getZ(i),1-geo.attributes.uv.getY(i))
       const ph=r.phase,c=cos(ph),s=sin(ph)
       mGrav.setXYZ(i,r.gravity[0],r.gravity[1],r.gravity[2])
       mDrift.setXYZ(i,r.drift[0],r.drift[1],r.drift[2])
       mWaveC.setXYZ(i,c*r.wave[0],c*r.wave[1],c*r.wave[2])
       mWaveS.setXYZ(i,s*r.wave[0],s*r.wave[1],s*r.wave[2])
       mCross.setXYZ(i,r.cross[0],r.cross[1],r.cross[2])
+      if(bloom)bloom.setXYZ(i,...r.bloom)
+      if(flutter){
+        const a=r.flutterPhase,v=r.flutter
+        flutter[0].setXYZ(i,cos(a)*v[0],cos(a)*v[1],cos(a)*v[2])
+        flutter[1].setXYZ(i,sin(a)*v[0],sin(a)*v[1],sin(a)*v[2])
+      }
     }
     const morphs=[mGrav,mDrift,mWaveC,mWaveS,mCross]
+    if(bloom)morphs.push(bloom)
+    if(flutter)morphs.push(...flutter)
     geo.morphTargetsRelative=true
     geo.morphAttributes.position=morphs
     // Precompute exact normal deltas for every morph basis so lighting & silk sheen
@@ -239,6 +249,7 @@ export function drapeWind(root,field,spec={}){
     obj.updateMorphTargets()
     obj.userData.windRig={
       mass:spec.mass||'medium',
+      bloom:spec.bloom,flutter:spec.flutter,
       amp:spec.amp??1,
       gravityScale:spec.gravityScale??1,
       driftScale:spec.driftScale??1,

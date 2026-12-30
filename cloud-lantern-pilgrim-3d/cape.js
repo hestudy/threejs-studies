@@ -105,12 +105,24 @@ function capeField(x,y,z,hero,lower=false){
   }
 }
 function wind(obj,hero,lower=false){
-  drapeWind(obj,(x,y,z)=>capeField(x,y,z,hero,lower),{
-    mass:lower?'light':'heavy',
-    amp:hero?1.12:1,
-    speedMul:lower?1.24:.94,
-    lag:lower?.42:0,
-  })
+  // The sewn region rides the same slow warp as the velvet. Release
+  // only the exposed organza into a second, faster travelling mode.
+  drapeWind(obj,(x,y,z)=>{
+    const field=capeField(x,y,z,hero,false)
+    if(lower){
+      const lip=hero?smooth((-z-443)/355):smooth((485-y)/167)
+      const light=capeField(x,y,z,hero,true)
+      for(let i=0;i<3;i++){
+        field.gravity[i]=mix(field.gravity[i],light.gravity[i],lip)
+        field.drift[i]=mix(field.drift[i],light.drift[i],lip)
+        field.wave[i]*=1-.53*lip
+      }
+      field.flutterPhase=light.phase+lip*2.8
+      field.flutter=light.wave.map(v=>.8*v*lip)
+    }
+    return field
+  },{mass:'heavy',amp:hero?1.12:1,speedMul:.94,
+    flutter:lower?{mass:'light',amp:1.13,speedMul:1.24,lag:.42}:null})
 }
 function insignia(g,m,hero){
   const crest=group(g,'Winged sun & four flight lights')

@@ -97,7 +97,9 @@ function fitGrip(points,triangles,wood){
     const a=Math.atan2(p.x,p.z)/step
     const surface=support(p.y)(p.y)/cos((a-Math.floor(a)-.5)*step)
     const gap=r-surface
-    const k=(surface+gap*mix(.002,1,smooth((gap-1.82)/4.2)))/r
+    // Preserve a positive clearance even deep in the compression zone.
+    const clearance=Math.max(.001,.019+.005*gap)
+    const k=(surface+mix(clearance,gap,smooth((gap-1.67)/3.85)))/r
     p.x*=k;p.z*=k
   }
   // A chord between two seated vertices can still cut a corner of the
@@ -109,38 +111,51 @@ function fitGrip(points,triangles,wood){
     const phi=step*(Math.floor(angle/step)+.5),x=sin(phi),z=cos(phi)
     const plane=support((a.y+b.y+c.y)/3)
     for(const p of [a,b,c]){
-      const k=plane(p.y)/(p.x*x+p.z*z)
+      const k=(plane(p.y)+.001)/(p.x*x+p.z*z)
       if(k>1){p.x*=k;p.z*=k}
     }
   }
 }
 
-const bones=[
-  // Joint stations, half-width and depth relative to the proximal phalanx.
-  [0,1.04,1.08],[.18,.975,1.01],[.345,.93,.908],[.445,1.046,1.066],[.514,.954,.92],
-  [.62,.887,.91],[.682,.844,.84],[.745,.95,.97],[.805,.89,.862],[.89,.818,.86],
-  [.945,.716,.735],[.978,.545,.58],[1,.27,.285]
+// Station (0 MCP, 1 PIP, 2 DIP, 3 tip), half breadth, dorsal height,
+// volar depth. Keep the pulps between the hinges and let the flat of the
+// nail run past the apex of the terminal pad.
+const phalanges=[
+  [.325,.942,.995,1.08],[.52,.95,.92,1.03],[.76,.92,.88,.9],
+  [1,1.06,1.13,.99],[1.2,.95,.91,.87],[1.48,.87,.83,.99],
+  [1.77,.835,.81,.85],[2,.945,.998,.865],[2.22,.84,.822,.84],
+  [2.49,.81,.75,.995],[2.72,.747,.69,.908],[2.9,.54,.52,.64],[3,.26,.25,.29]
 ]
-// MCP, PIP, DIP and tip (CMC, MCP, IP and tip for the thumb).
-function digit(skin,root,landmarks,r,widthAxis,thumb=false){
+// The thumb's first span lies in the palm. Transport its frame through
+// the saddle, then roll the pulp towards the fingers (or onto the shaft).
+function digit(skin,root,landmarks,r,opposition=null){
   const line=new T.CatmullRomCurve3(landmarks,false,'catmullrom',.42)
-  const stations=[0,.445,.745,1]
-  let prev=root,lastTangent
-  for(const [t,w,d] of bones){
-    const j=t<stations[1]?0:t<stations[2]?1:2
-    const u=(j+(t-stations[j])/(stations[j+1]-stations[j]))/3
-    const center=line.getPoint(u),tangent=line.getTangent(u)
-    if(thumb&&lastTangent)widthAxis.applyQuaternion(new T.Quaternion().setFromUnitVectors(lastTangent,tangent))
-    lastTangent=tangent
-    if(thumb&&t<.34)continue
-    const pad=widthAxis.clone().cross(tangent).normalize()
-    const wide=tangent.clone().cross(pad).normalize()
-    const radius=r*(thumb?1+.25*(1-smooth(t/.72)):1)
+  let prev=root,last=line.getTangent(0)
+  const axis=opposition?skin.points[root[3]].clone().lerp(skin.points[root[2]],.5)
+    .sub(skin.points[root[7]]).normalize():V(1,0,0)
+  for(const [t,w,back,front] of phalanges){
+    const center=line.getPoint(t/3),tangent=line.getTangent(t/3)
+    if(opposition){
+      axis.applyQuaternion(new T.Quaternion().setFromUnitVectors(last,tangent))
+      last=tangent
+      if(t<.7)continue
+    }
+    const pad=axis.clone().cross(tangent).normalize()
+    if(opposition){
+      const target=opposition.clone().projectOnPlane(tangent).normalize()
+      const twist=Math.atan2(tangent.dot(pad.clone().cross(target)),pad.dot(target))
+      pad.applyAxisAngle(tangent,twist*smooth((t-.65)/1.87))
+    }
+    const wide=tangent.clone().cross(pad)
+    const radius=r*(opposition?1+.34*(1-smooth(t/1.52)):1)
     const ring=skin.ring(Array.from({length:8},(_,k)=>{
       const a=(k-1)*PI/4,x=sin(a),z=-cos(a)
-      const dorsal=z<0?1+.135*x*x:1
-      return center.clone().addScaledVector(wide,x*w*radius*1.11)
-        .addScaledVector(pad,z*d*radius*dorsal*1.055)
+      const plate=smooth((t-2)/.56)
+      const h=z<0?back*(1+(.24+.34*plate)*x*x):front
+      const breadth=w*(1+.08*Math.max(0,-z))
+      const bevel=t<.5?z*2.15-.85*x:0
+      return center.clone().addScaledVector(wide,x*breadth*radius*1.085)
+        .addScaledVector(pad,z*h*radius*1.06).addScaledVector(tangent,bevel)
     }))
     skin.join(prev,ring);prev=ring
   }
@@ -157,10 +172,10 @@ function arm(skin,rows){
     const wide=tangent.clone().cross(V(0,0,1)).normalize(),pad=wide.clone().cross(tangent)
     const loop=skin.ring(Array.from({length:20},(_,k)=>{
       const a=(k-4)*PI/10,X=sin(a),Z=-cos(a)
-      const ulna=i===rows.length-2?1.25*Math.max(0,X)**6:0
-      const radius=i===rows.length-1?-.9*Math.max(0,-X)**6:0
+      const ulna=i===rows.length-2?1.55*Math.max(0,X)**6:0
+      const radius=i===rows.length-1?-1.12*Math.max(0,-X)**6:0
       return center.clone().addScaledVector(wide,X*w*1.017+ulna+radius)
-        .addScaledVector(pad,Z*d*1.017)
+        .addScaledVector(pad,Z*d*1.017*(1+(i>=rows.length-2?.16:0)*X*X))
     }))
     if(prev)skin.join(prev,loop)
     else skin.faces.push(loop)
@@ -169,7 +184,7 @@ function arm(skin,rows){
   return prev
 }
 
-function palm(skin,wrist,rows){
+function palm(skin,wrist,rows,grip=false){
   let prev=wrist
   const rings=rows.map(([y,w,z,d,bend,arch,fullness,offset=0],j)=>{
     const loop=skin.ring(Array.from({length:j===1?19:20},(_,k)=>{
@@ -177,18 +192,25 @@ function palm(skin,wrist,rows){
       const u=side?Math.sign(sin(a)):((k<9?k:18-k)-4)/4
       const x=mix(sin(a),u*.935,Math.min(.99,(j+1)/3))
       const s=k<9?-1:k===9||k===19?0:1
-      const thenar=Math.exp(-(((x+.59)/.43)**2)),heel=Math.exp(-(((x-.63)/.37)**2))
-      const hollow=Math.exp(-(((x-.08)/.39)**2))
-      const relief=s>0?fullness*(3.6*thenar+2.1*heel-1.65*hollow):0
-      const depth=side?0:d*(1-.33*x*x-.14*x**6)
-      // Leave low, tapering ridges over the four extensor tendons.
-      const ridge=s<0&&k%2?fullness*[.75,1,.84,.58][(k-1)/2]:0
-      const p=V(offset+w*x,y+bend*x-arch*x*x,z+s*depth+relief-ridge+fullness*1.6*x*x)
+      // A broad carpal arch narrows into the hollow. The thenar mass
+      // runs diagonally out to the thumb, the ulnar heel follows digit V.
+      const thenar=Math.exp(-(((x+.4+.105*j)/.405)**2))
+      const heel=Math.exp(-(((x-.69)/.33)**2)),hollow=Math.exp(-(((x-.08)/.34)**2))
+      const relief=s>0?[3.2,6.8,5.8,1.45][j]*thenar+
+        [1.7,3.7,4.3,1.9][j]*heel-fullness*2.55*hollow:0
+      const depth=side?0:d*(1-.24*x*x-.19*x**6)
+      const ridge=s<0&&k%2?fullness*[1.33,1.78,1.54,.93][(k-1)/2]:0
+      const cup=(1.6+1.95*fullness)*(x+.12)**2
+      const p=V(offset+w*x,y+bend*x-arch*x*x,z+s*depth+relief-ridge+cup)
       if(s>0){
         const root=Math.max(0,-x)**1.85
-        p.x+=root*(offset?[6,12,14,6]:[4,7,6,1])[j]
-        p.z+=root*(offset?[6,12,12,4]:[2,5,4,2])[j]
+        p.x+=root*(grip?[6,12,11,6]:[4,7,6,1])[j]
+        p.z+=root*(grip?[5,10,10,4]:[1,3,3,1])[j]
       }
+      // Draw the first web out into a curved saddle. Its crown sits
+      // distally and palmward of the opening in the dorsal rails.
+      if(j===2&&k===19)p.add(grip?V(-.6,1.6,3.2):V(-1,4,3.5))
+      if(j===2&&k===18)p.y+=1.1
       return p
     }))
     skin.join(prev,loop,j===1||j===2);prev=loop
@@ -206,20 +228,20 @@ function knuckles(skin,edge,landmarks,radii,grip){
   const back=[],front=[],web=[]
   const vertex=p=>skin.points.push(p)-1
   for(let i=0;i<=8;i++){
-    const j=Math.floor(i/2),m=j===4?3:j
-    const r=radii[m],seam=i%2===0
+    const j=Math.floor(i/2),m=Math.min(j,3)
+    const seam=i%2===0,inner=seam&&j>0&&j<4
+    const r=inner?(radii[m]+radii[m-1])*.5:radii[m]
     const p=roots[m].clone()
+    if(inner)p.lerp(roots[j-1],.43)
+    else if(seam)p.x+=r*(j===0?-.94:.94)
+    // The dorsal notch starts near the head. The volar commissure
+    // continues distally with a soft bevel on the first phalanx.
+    const h=inner?.795:seam?.97:grip?1.78:1.535
+    back.push(vertex(p.clone().add(V(0,inner?-3.8:-2.15,-h*r))))
+    front.push(vertex(p.clone().add(V(0,inner?(grip?2.5:3.95):.4,(seam?.85:1.38)*r))))
     if(seam){
-      if(j===0||j===4)p.x+=r*(j===0?-.94:.94)
-      else p.lerp(roots[j-1],.5)
-    }
-    p.y-=seam?4.2:5.3
-    const depth=r*(seam?.92:1.39)
-    back.push(vertex(p.clone().add(V(0,0,-depth))))
-    front.push(vertex(p.clone().add(V(0,0,depth))))
-    if(seam){
-      if(j===0||j===4)p.x+=j===0?-.95:.95
-      p.y+=j&&j<4?(grip?4.5:6):.6
+      if(!inner)p.x+=j===0?-.95:.95
+      p.y+=inner?(grip?-.5:.58):-1
       web.push(vertex(p))
     }
   }
@@ -227,43 +249,48 @@ function knuckles(skin,edge,landmarks,radii,grip){
   landmarks.forEach((points,j)=>{
     const k=j*2
     const root=[back[k],back[k+1],back[k+2],web[j+1],front[k+2],front[k+1],front[k],web[j]]
-    digit(skin,root,points,radii[j],V(1,0,0))
+    digit(skin,root,points,radii[j])
   })
 }
 
-const radii=[5.68,5.93,5.42,4.63]
+// Each finger has its own ray. The proximal span is about half the
+// MCP-to-tip length, and the last two spans approach parity on digit V.
+const radii=[5.49,5.79,5.29,4.43]
 const relaxed=[
-  [[-17,48,1],[-19,68,4.9],[-19.2,80.7,11],[-18.4,89.6,19.6]],
-  [[-5,50,-1],[-5.4,72,2.4],[-5.3,86,10.8],[-5.2,95.8,21.7]],
-  [[6.7,48,0],[7.1,68.7,5.3],[7,80.8,14.8],[6.6,88.4,25.6]],
-  [[17.4,43,2.1],[19,60,9.1],[18.7,69.5,19.3],[17.7,75,29.2]]
+  [[-17,48,1],[-19.5,71,4.1],[-20,83.3,9.2],[-19,91.2,15.9]],
+  [[-5,50,-1.8],[-5.9,75.4,3.5],[-6,87.6,12.2],[-6.5,94.6,21.5]],
+  [[6.7,47.4,-.45],[7.6,70.2,7.3],[7.1,79.8,17.3],[5.7,84.6,27.3]],
+  [[17,41.6,3.2],[19.1,58.6,11.7],[18.2,64.5,19.8],[16.3,67.1,28.6]]
 ]
 const floating=[
-  [[-17,48,2],[-20.8,67.8,2.9],[-24.6,80.8,5.6],[-26.2,90,14.2]],
-  [[-5,50,-1],[-7.2,72.7,-2.7],[-8.9,88.7,-.1],[-10.8,100.5,7.8]],
-  [[6.7,48,-.2],[8.7,69,2.1],[9.7,82,7.4],[7.8,91,16.9]],
-  [[17.4,43,1.4],[21.8,59.3,5.6],[23.6,69.2,11.3],[22,77.2,19.4]]
+  [[-17,48,1],[-22.2,70.5,-1.5],[-25.5,83.4,.6],[-26.7,92.8,5.5]],
+  [[-5,50,-1.8],[-7,76,-3.2],[-8.1,90.7,1.3],[-9.2,100.2,8.1]],
+  [[6.7,47.4,-.45],[9.6,71,3.9],[10.5,83,11],[9.6,90.2,19.6]],
+  [[17,41.6,3.2],[23.1,58.9,8.9],[25.3,66.8,14.7],[25,72.1,22.6]]
 ]
 
-function openHand(skin,trailing){
+export function openHandFrame(trailing=false){
   const origin=trailing?V(322,570,-139):V(172,500,44)
   const distal=(trailing?V(.8,-.342,-.54):V(.30,-.94,.16)).normalize()
   const across=trailing?V(-.17,.77,-.63):V(.63,0,-.79)
   const normal=across.clone().cross(distal).normalize()
-  const frame=new T.Matrix4().makeBasis(distal.clone().cross(normal),distal,normal).setPosition(origin)
-  const inv=frame.clone().invert()
+  return new T.Matrix4().makeBasis(distal.clone().cross(normal),distal,normal).setPosition(origin)
+}
+
+function openHand(skin,trailing){
+  const frame=openHandFrame(trailing),inv=frame.clone().invert()
   const path=trailing?[[173,674,-35,21],[222,625,-67,20],[268,594,-98,17.8],[300,577,-122,15.3]]:
     [[126,651,22,22],[136,602,26,21],[152,558,33,18],[165,522,40,15.3]]
   const rows=path.map(([x,y,z,r])=>[...V(x,y,z).applyMatrix4(inv).toArray(),r])
-  const wrist=arm(skin,[...rows,[0,-8,0,14,12.3],[0,0,0,13.9,11.7]])
+  const wrist=arm(skin,[...rows,[0,-8,0,14.4,12.1],[0,0,0,14.2,10.9]])
   const {thumb,edge}=palm(skin,wrist,[
-    [7,15.2,0,11.6,-.5,.5,.37],[18,19.6,-.6,11,-1,.8,.9],
-    [29,22,-1.2,10.1,-1,1.1,1],[37,23,-1,9.4,-1.4,2.1,.6]
+    [7,15.75,-.45,10.4,-.5,.5,.39],[18,19.9,-1.35,9.65,-1,.8,.9],
+    [29,22.3,-1.9,9,-1,1.3,1],[36,23,-1.95,8.65,-1.9,2.35,.84]
   ])
   knuckles(skin,edge,(trailing?floating:relaxed).map(row=>row.map(p=>V(...p))),radii,false)
-  const opposition=trailing?[[-20,21,6],[-28,31,13],[-33,43,18],[-31.5,56,19]]:
-    [[-19,21,7],[-26.5,33,16],[-28,46,21],[-24.5,57,23]]
-  digit(skin,thumb,opposition.map(p=>V(...p)),6.65,V(0,1,0),true)
+  const opposition=trailing?[[-12,12,5],[-28,29,12],[-34.8,42,16.9],[-33.4,54.6,18.6]]:
+    [[-12,12,5],[-26.5,30,14],[-29.2,43.8,19.8],[-25.6,55.9,22.3]]
+  digit(skin,thumb,opposition.map(p=>V(...p)),6.48,V(1,0,-.45))
   return frame
 }
 
@@ -277,19 +304,19 @@ function closedHand(skin,handle){
   const rows=path.map(([x,y,z,r])=>[...V(x,y,z).applyMatrix4(inverse).toArray(),r])
   const wrist=arm(skin,[...rows,[32,-50,-6,15.3,13.1],[23,-42,-8,14.9,12.6]])
   const {thumb,edge}=palm(skin,wrist,[
-    [-35,17.3,-10,12.4,8.3,.4,.27,15.7],[-25,21.1,-14,12.1,7.2,.9,.75,7.8],
-    [-15,25.4,-17,10.5,4.5,1.4,1,1.8],[-9,26.4,-18.4,9.2,1.4,2.1,.6,-.7]
-  ])
+    [-35,17.3,-10,11.9,8.3,.4,.27,15.7],[-25,21.1,-14,11.2,7.2,.9,.75,7.8],
+    [-15,25.4,-17.8,9.7,4.5,1.4,1,1.8],[-8,25.4,-19.5,9.3,1.4,2.1,.82,-.7]
+  ],true)
   // Each phalanx has an independent bearing, elevation and distance from
   // the axis. Finger pads follow the wood while the joints stand proud.
   const grip=[
-    [[4,20.3,19.6],[68,22.5,20.3],[132,22.1,19.6],[199,17.8,17.25]],
-    [[11,7.05,20.5],[81,8.7,20.7],[145,9.5,19.8],[218,6.5,17.6]],
-    [[6,-6.35,20],[72,-3.8,20.2],[134,-1.65,19.45],[205,-3.9,17.42]],
-    [[-7,-17.85,19.1],[55,-15.55,19.3],[110,-12.55,18.6],[180,-12.25,17.4]]
+    [[11,19.75,19.95],[86,20.83,20.4],[142,20.2,19.4],[188,17.2,17.5]],
+    [[17,6.85,21.25],[98,8.24,20.85],[158,8.55,19.6],[207,6,17.4]],
+    [[8,-5.4,20.2],[86,-3.69,20.22],[142,-2.92,19.4],[191,-4.37,17.45]],
+    [[-1,-16.85,18.95],[67,-14.5,19.15],[119,-13.05,18.45],[163,-13.45,16.99]]
   ]
-  knuckles(skin,edge,grip.map(row=>row.map(([a,y,r])=>V(-y,r*sin(a*PI/180),-r*cos(a*PI/180)))),[6.02,6.18,5.65,4.98],true)
-  digit(skin,thumb,[V(-11,-28,-1),V(-22.3,-20,5.1),V(-28.1,-12,14.35),V(-29.1,1.6,17.65)],6.85,V(-.36,1,-.35),true)
+  knuckles(skin,edge,grip.map(row=>row.map(([a,y,r])=>V(-y,r*sin(a*PI/180),-r*cos(a*PI/180)))),[5.95,6.11,5.54,4.75],true)
+  digit(skin,thumb,[V(-5,-31,-4),V(-21.7,-20.4,6.5),V(-26.6,-10.2,15.45),V(-26.36,2.64,17.65)],6.82,V(.25,0,-1))
   return frame
 }
 

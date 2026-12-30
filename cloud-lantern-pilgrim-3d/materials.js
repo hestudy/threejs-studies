@@ -297,7 +297,7 @@ export function palette(){
     thread:std('#fbbb55',.44,.49,{emissive:'#d47318',emissiveIntensity:.19}),
     porcelain:new T.MeshPhysicalMaterial({map:porcelain,color:0xf2eee7,roughness:.42,clearcoat:.27,clearcoatRoughness:.32,side:T.DoubleSide}),
     socket:std('#2c1b22',.47), obsidian:std('#3d3846',.77),
-    hand:new T.MeshPhysicalMaterial({color:'#3d3846',roughness:.665,specularIntensity:.68,
+    hand:new T.MeshPhysicalMaterial({color:'#3d3846',roughness:.565,specularIntensity:.78,
       sheen:.085,sheenRoughness:.78,sheenColor:'#d9b8b2'}),
     hair:floss('#ded5dd',.47,.35),hairShade:floss('#c5b9c5',.54,.28),
     braid:floss('#ebd5c9',.47,.32),silkPearl:floss('#ffedcc',.46,.39),silkGold:floss('#ffb950',.43,.44),

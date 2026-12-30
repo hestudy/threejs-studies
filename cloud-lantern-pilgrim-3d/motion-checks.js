@@ -57,7 +57,7 @@ function maskProbe(mask,hair){
 }
 
 export function checkMotion({root,joints,wind,motion,play,step}){
-  const soles=[],cloth=[],hair=[]
+  const soles=[],cloth=[],hair=[],stations=[],cuffs=[]
   const staff=root.getObjectByName('Starlight • traveller’s crook')
   const link=root.getObjectByName('Gravity pivot')
   const velvet=root.getObjectByName('Constellation velvet').children[0]
@@ -65,6 +65,9 @@ export function checkMotion({root,joints,wind,motion,play,step}){
   const badges=root.getObjectByName('Winged sun & four flight lights').children
   let mask
   root.traverse(o=>{
+    const station=o.userData.hairStation
+    if(station)stations.push({bone:o,index:station.index,rest:V().fromArray(station.pivot)})
+    if(o.userData.cuff)cuffs.push(o)
     if(!o.isMesh)return
     if(o.material.name==='sole')soles.push(o)
     if(o.material.name==='porcelain')mask=o
@@ -95,7 +98,8 @@ export function checkMotion({root,joints,wind,motion,play,step}){
   check(ferrule.length,'missing ferrule')
   const result={treadError:0,staff:Infinity,cape:Infinity,organza:Infinity,skirt:Infinity,sash:Infinity,
     tassel:Infinity,thigh:Infinity,knee:Infinity,skirtArm:Infinity,sashArm:Infinity,capeBody:Infinity,capeArm:Infinity,capeForearm:Infinity,
-    velvetOverOrganza:Infinity,sashOutsideSkirt:Infinity,upperOutsideLower:Infinity,badgeError:0}
+    velvetOverOrganza:Infinity,sashOutsideSkirt:Infinity,upperOutsideLower:Infinity,badgeError:0,
+    hairRootError:0,hairLengthError:0,hairExcursion:0,cuffBloom:0}
   const upperSkirt=root.getObjectByName('Upper pleated tunic')?.children.find(o=>o.isMesh&&o.material.name==='tunic')
   const lowerSkirt=root.getObjectByName('Lower linen underskirt')?.children.find(o=>o.isMesh&&o.material.name==='linen')
   const sashMesh=root.getObjectByName('Gold-edged sash tail')?.children.find(o=>o.isMesh&&o.material.name==='sash')
@@ -303,6 +307,23 @@ export function checkMotion({root,joints,wind,motion,play,step}){
       v.fromBufferAttribute(velvet.geometry.attributes.position,badge.userData.station)
       result.badgeError=Math.max(result.badgeError,Math.abs(v.distanceTo(badge.position)-2))
     }
+    // Measure the transforms actually sent to skinning. The curled guide
+    // has unequal rest lengths, so test every span separately.
+    let last
+    for(const {bone,index,rest} of stations){
+      v.copy(rest).applyMatrix4(bone.matrix)
+      const travel=v.distanceTo(rest)
+      if(index===0)result.hairRootError=Math.max(result.hairRootError,travel)
+      else{
+        const error=Math.abs(v.distanceTo(v2)-rest.distanceTo(last))
+        result.hairLengthError=Math.max(result.hairLengthError,error)
+        result.hairExcursion=Math.max(result.hairExcursion,travel)
+      }
+      v2.copy(v)
+      last=rest
+    }
+    for(const cuff of cuffs)result.cuffBloom=Math.max(result.cuffBloom,Math.abs(cuff.morphTargetInfluences[5]))
+    check(result.hairLengthError<.001&&result.hairRootError<.001,'hair stretched or detached')
     Object.assign(result,hairCheck())
     check(result.badgeError<.001,'detached wing light')
     check(result.thigh>=37&&result.knee>=37,'leg intrusion '+result.thigh)
@@ -360,8 +381,11 @@ export function checkMotion({root,joints,wind,motion,play,step}){
     const start=mesh.userData.hemStart
     let pooled=0
     for(let i=start;i<pos.count;i++)if(pos.getY(i)<20)pooled++
+    result[mesh===velvet?'velvetPooled':'organzaPooled']=pooled/(pos.count-start)
     check(pooled>.1*(pos.count-start),'insufficient floor contact '+mesh.material.name)
   }
+  check(result.hairExcursion>20&&result.hairExcursion<180,'inactive or unstable hair')
+  check(result.cuffBloom>.1&&result.cuffBloom<3,'inactive or unstable cuffs')
   check(phases.launch[0]<-450&&phases.impact[0]<-420,'missing drop')
   check(phases.apex[0]>-180&&phases.fall[0]>55&&phases.fall[1]>10,'missing updraft')
   return {...Object.fromEntries(Object.entries(result).map(([k,v])=>[k,+v.toFixed(5)])),phases}

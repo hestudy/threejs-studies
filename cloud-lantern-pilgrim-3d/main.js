@@ -209,8 +209,12 @@ function layout(){
     ]
     for(const cfg of configs){
       const sim=new WindSimulation(cfg.preset)
-      sim.simulateTo(cfg.t,cfg.preset,cfg.gusts)
       place(kind,cfg.x,hero?-18:-382,hero?.54:.64,hero?.82:.72,hero?580:0,sim)
+      // Run anchors and hinges on the exact same timeline as the panels.
+      sim.simulateTo(cfg.t,cfg.preset,cfg.gusts,dt=>{
+        for(const a of anchors)if(a.sim===sim)sim.applyAnchor(a.obj,dt)
+        for(const p of pendulums)if(p.sim===sim)sim.applyPendulum(p.obj,dt)
+      })
     }
   }else if(view==='portrait'){
     place(kind,40,-5,2.72,.79,958)
@@ -304,7 +308,7 @@ function applySimulation(dt,seconds,staticMode=false){
     }
   }
   for(const {obj,sim} of windMorphs)sim.applyMorph(obj)
-  for(const {obj,sim} of anchors)sim.applyAnchor(obj)
+  for(const {obj,sim} of anchors)sim.applyAnchor(obj,dt)
   for(const {obj,sim} of pendulums)sim.applyPendulum(obj,dt,staticMode)
   for(const {obj,sim} of flames)sim.applyFlame(obj,staticMode?0:seconds)
   if(!staticMode){
@@ -344,18 +348,8 @@ if(fixed){
     for(let i=0;i<steps;i++)live.step(1/60)
     window.pilgrim=live.rig
   }else if(view==='wind-study'){
-    // Step each actor's independent simulation slightly so pendulums settle into their phase.
-    for(const {sim} of actors){
-      const target=sim.time
-      for(let i=0;i<36;i++){
-        sim.step(1/60)
-        for(const p of pendulums)if(p.sim===sim)sim.applyPendulum(p.obj,1/60,false)
-      }
-      sim.time=target
-    }
-    applySimulation(1/60,1.8,true)
-    // Preserve live pendulum angles computed in the loop above for wind-study.
-    for(const p of pendulums)p.sim.applyPendulum(p.obj,1/60,false)
+    for(const {obj,sim} of windMorphs)sim.applyMorph(obj)
+    for(const {obj,sim} of flames)sim.applyFlame(obj,sim.time)
   }else if(query.has('t')){
     const tSec=parseFloat(query.get('t'))||0
     const gustAt=query.has('gust')?[{t:parseFloat(query.get('gust')),strength:1.25}]:[]

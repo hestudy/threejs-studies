@@ -3,15 +3,16 @@
 import * as T from 'three'
 import {V,sat,smooth,mix,sin,section,batch} from './sculpt.js'
 import {armEnvelope,mantleSolver,robeSolver,ribbonSolver} from './garments.js'
+import {gravity,speed,spring,response} from './dynamics.js'
 
-const {tanh,exp}=Math
+const {tanh,exp,abs}=Math
 const down=V(0,-1,0)
-// Acceleration in plate units/s², from the height and duration of the leap.
-const gravity=8*428/(1.74*.514)**2
+const sides=['L','R']
 function sensor(){
   const last=V(),raw=V(),previous=V(),velocity=V(),acceleration=V()
+  const result={velocity,acceleration,relative:V()}
   let ready=false
-  return function sample(point,dt){
+  return function sample(point,dt,wind){
     if(dt>0){
       raw.subVectors(point,last).divideScalar(dt)
       velocity.lerp(raw,1-exp(-dt*39))
@@ -20,46 +21,60 @@ function sensor(){
       ready=true
     }
     last.copy(point)
-    return {velocity,acceleration}
+    result.relative.subVectors(wind,velocity).divideScalar(speed)
+    return result
   }
 }
 
-// Implicit spring integration with stiffness in rad/s and a damping ratio.
-// The independent modes carry the long swing, shorter waves and lateral lag.
-function spring(rate,damping){
-  let value,velocity=0
-  return function integrate(target,dt){
-    if(value===undefined)value=target
-    const k=rate*rate*dt
-    velocity=(velocity+k*(target-value))/(1+dt*(2*damping*rate+k))
-    value+=velocity*dt
-    return value
+// Consecutive orientations give an axis-angle velocity without Euler wrap.
+// Differentiate in the fixed frame, then express both terms in head space.
+function rotationSensor(){
+  const last=new T.Quaternion(),current=new T.Quaternion(),dq=new T.Quaternion()
+  const raw=V(),old=V(),omega=V(),alpha=V()
+  let ready=false
+  return (frame,dt,w,a)=>{
+    current.setFromRotationMatrix(frame)
+    if(dt>0){
+      dq.copy(last).invert().premultiply(current)
+      const s=Math.hypot(dq.x,dq.y,dq.z)
+      const gain=s>1e-9?2*Math.atan2(s,abs(dq.w))/s/dt:0
+      raw.set(dq.x,dq.y,dq.z).multiplyScalar(dq.w<0?-gain:gain)
+      omega.lerp(raw,1-exp(-dt*40))
+      if(ready)alpha.lerp(old.subVectors(raw,old).divideScalar(dt),1-exp(-dt*26))
+      old.copy(raw)
+      ready=true
+    }
+    last.copy(current)
+    current.invert()
+    w.copy(omega).applyQuaternion(current)
+    a.copy(alpha).applyQuaternion(current)
+    return current
   }
 }
-function response(rate,damping,drag){
-  const sway=spring(rate*.56,.58),first=spring(rate,damping),second=spring(rate*.74,damping)
-  const float=spring(rate*1.29,.55)
-  return function solve({velocity:v,acceleration:a},state,dt){
-    const {air,impact,gait}=state
-    // In the socket frame g_eff = g - a. Opposing vertical air resistance
-    // grows with speed squared. The suspension term vanishes under support.
-    const vy=v.y/1140,ay=a.y/gravity
-    const suspended=air*sat(-ay)*(.34+.66*exp(-.94*vy*vy))
-    const lift=.94*suspended+.23*air-drag*vy*Math.abs(vy)-.115*tanh(ay)
-    const free=float(Math.max(-.72,Math.min(1.85,lift))*air-.69*impact,dt)
-    const push=-tanh(.55*ay+vy*.48)
-    const bounce=first(push,dt)
-    const trail=second(bounce,dt)
-    const swing=sway(-.68*tanh(a.x/1800)-.32*tanh(v.x/215)+.49*gait,dt)
-    return {free,bounce,trail,swing}
-  }
-}
-
 function hairSolver(mane){
   // Skin every lock along its original transported guide. Each successive
   // section rotates about the preceding section, keeping arc lengths fixed.
   const bones=[new T.Bone()],locks=[],parts=[...mane.children]
-  const axis=V(),q=new T.Quaternion(),v=V()
+  const axis=V(),q=new T.Quaternion(),v=V(),angles=new T.Euler()
+  const spin=rotationSensor(),omega=V(),alpha=V(),inertia=V(),flow=V(),load=V()
+  const radius=V(),air=V(),spinSpeed=V(),scratch=V(),tangent=V(),target=V()
+  const toCollar=new T.Matrix4(),fromCollar=new T.Matrix4(),correction=new T.Quaternion()
+  // A rounded support surface follows the cowl, neck and shoulder caps
+  // through chest/head counter-rotation. Project before restoring arc length.
+  function contact(p,pad){
+    scratch.copy(p).applyMatrix4(toCollar)
+    const r=Math.sqrt(scratch.x**2+scratch.z**2)
+    const collar=154-56*smooth((r-48)/67)
+    const shoulder=106-55*smooth((abs(scratch.z)-12)/68)
+    const floor=Math.max(collar,shoulder)+pad
+    if(scratch.y<floor+10&&r<148){
+      const depth=floor-scratch.y
+      // Begin rolling the curl away before contact. Short terminal
+      // spans cannot absorb the entire penetration in one frame.
+      scratch.y+=smooth((148-r)/32)*(depth>10?depth:(depth+10)**2/40)
+      p.copy(scratch).applyMatrix4(fromCollar)
+    }
+  }
   for(const obj of parts){
     const {position,uv}=obj.geometry.attributes,guide=obj.userData.guide
     const ids=new Uint16Array(position.count*4),w=new Float32Array(ids.length)
@@ -68,9 +83,21 @@ function hairSolver(mane){
       const {rows,phase}=guide,tip=rows.at(-1)
       const reach=smooth((-tip[2]-15)/95)*smooth((Math.hypot(tip[0],tip[2])-76)/66)
       const guides=Array.from({length:n+1},(_,i)=>V(...section(rows,i/n)))
-      const chain=guides.map(()=>new T.Bone())
+      const chain=guides.map((pivot,index)=>{
+        const bone=new T.Bone()
+        bone.userData.hairStation={pivot:pivot.toArray(),index}
+        return bone
+      })
       bones.push(...chain)
-      locks.push({chain,guides,phase,reach,side:tip[0]/155,layer:sat((tip[1]-880)/180)})
+      const fine=sat((tip[1]-885)/192+.12*sin(phase))
+      const spans=[]
+      for(let i=1;i<=n;i++){
+        const t=i/n,rest=V().subVectors(guides[i],guides[i-1])
+        const rate=(53+8*fine)*(1.11-.43*t)
+        spans.push({rest,length:rest.length(),pad:section(rows,t)[4]+3,
+          pitch:spring(rate,.54),roll:spring(rate,.61),point:guides[i].clone(),velocity:V(),rotation:new T.Quaternion()})
+      }
+      locks.push({chain,guides,spans,phase,reach,side:tip[0]/155,fine})
     }
     for(let i=0;i<position.count;i++){
       const t=guide?n*sat(1-uv.getY(i)):0,k=Math.min(n-1,Math.floor(t))
@@ -94,30 +121,76 @@ function hairSolver(mane){
     obj.removeFromParent();mane.add(hair)
   }
   mane.add(...bones)
-  const fine=response(37,.4,.63),soft=response(24,.47,.48)
+  const fast=response(37,.4,.63),soft=response(24,.47,.48)
   return (state,dt)=>{
-    const {head,flow,wind,headDown}=state
-    const outer=fine(head,state,dt),inner=soft(head,state,dt)
-    if(!state.display)return
-    const draft=wind.layers.light
-    for(const {chain,guides,phase,reach,side,layer} of locks){
-      const weight=.3+.41*layer+.22*sin(phase)
-      const lift=mix(inner.free,outer.free,weight)
-      const w=flow+.22*draft.drift.x
-      const flutter=.036*draft.waveAmp.x+.078*flow+.047*Math.abs(lift)
+    const {head,wind,headDown,frames}=state
+    const outer=fast(head,state,dt),inner=soft(head,state,dt)
+    const inv=spin(frames.head,dt,omega,alpha)
+    inertia.copy(head.acceleration).applyQuaternion(inv)
+    flow.copy(head.relative).applyQuaternion(inv)
+    toCollar.copy(frames.chest).invert().multiply(frames.head)
+    toCollar.elements[12]-=897*toCollar.elements[4]
+    toCollar.elements[13]-=897*toCollar.elements[5]
+    toCollar.elements[14]-=897*toCollar.elements[6]
+    fromCollar.copy(toCollar).invert()
+    for(const {chain,guides,spans,phase,reach,side,fine} of locks){
+      if(!reach)continue
+      const lift=mix(inner.free,outer.free,fine)
+      const bounce=mix(inner.bounce,outer.bounce,fine)
+      const ripple=wind.time*(14+6*fine)+phase
+      let bend=0,sweep=0
       v.copy(guides[0])
-      for(let i=0;i<chain.length;i++){
-        const bone=chain[i],t=i/(chain.length-1)
-        if(i)v.add(axis.subVectors(guides[i],guides[i-1]).applyQuaternion(q))
-        const bounce=mix(inner.bounce,outer.bounce,weight)+t*inner.trail
-        const guideAngle=-.19-.72*headDown.z+.85*w+1.05*lift+.83*bounce+
-          flutter*sin(wind.time*(14+3*layer)+phase-6*t)+.11*sin(phase)*w
-        const angle=reach*smooth(t*1.6)*(1.55-.54*layer)*tanh(guideAngle*.84)
-        const spread=t*reach*(.16*outer.swing-.095*draft.cross.x+
-          side*(.13*w+.23*lift)+.3*headDown.x)
-        bone.rotation.set(angle,-.16*spread,spread)
-        q.copy(bone.quaternion)
-        bone.position.subVectors(v,axis.copy(guides[i]).applyQuaternion(q))
+      for(let i=0;i<spans.length;i++){
+        const span=spans[i],t=(i+1)/spans.length
+        const {point,velocity,rest,length,rotation}=span
+        radius.copy(point);radius.y-=897
+        spinSpeed.crossVectors(omega,radius)
+        // Apparent acceleration in the moving head frame: translation,
+        // Euler, centrifugal and Coriolis terms, in model units/s².
+        load.copy(inertia).negate().sub(scratch.crossVectors(alpha,radius))
+          .sub(scratch.crossVectors(omega,spinSpeed))
+          .addScaledVector(scratch.crossVectors(omega,velocity),-2)
+        air.copy(flow).addScaledVector(spinSpeed,-1/speed).addScaledVector(velocity,-1/speed)
+        tangent.copy(rest).applyQuaternion(rotation).normalize()
+        // Mostly transverse drag. A lock already streaming downwind
+        // presents a much smaller area to the flow.
+        air.addScaledVector(tangent,-.84*air.dot(tangent))
+        const draft=tanh(-air.z*1.32),cross=tanh(air.x*1.8)
+        const flutter=(.09+.12*fine)*t*t*sat(air.length()+.22*abs(lift))
+        const flex=reach*smooth(t*1.24)*(.94+.24*fine)
+        const pitch=-.17-.62*headDown.z+.97*draft+.91*lift+.63*bounce+
+          .25*tanh((load.y-load.z)/gravity)+flutter*sin(ripple-6*t)
+        const roll=.34*cross+.37*tanh(load.x/2450)+.15*outer.swing+
+          side*(.15*draft+.21*lift)+.37*headDown.x+flutter*.6*sin(ripple-7*t+1.7)
+        // Propagate the upstream bend, retaining local load at each span.
+        // The stiff roots carry the parting, the free tips lag and recoil.
+        bend=span.pitch(mix(flex*1.36*tanh(pitch*.86),bend,.22+.33*t),dt)
+        sweep=span.roll(mix(flex*roll,sweep,.2+.29*t),dt)
+        q.setFromEuler(angles.set(bend,-.31*sweep,sweep))
+        axis.copy(rest).applyQuaternion(q)
+        target.copy(v).add(axis)
+        contact(target,span.pad)
+        tangent.subVectors(target,v).setLength(length)
+        // Limit angular shock at the short turned-under ends. Apply this
+        // in simulation time, even on ticks which are never drawn.
+        if(axis.distanceToSquared(tangent)>1e-8)
+          q.premultiply(correction.setFromUnitVectors(axis.normalize(),tangent.normalize()))
+        if(dt>0)rotation.rotateTowards(q,dt*(17+4*fine))
+        else rotation.copy(q)
+        q.copy(rotation)
+        target.copy(rest).applyQuaternion(q).add(v)
+        if(dt>0)velocity.subVectors(target,point).divideScalar(dt)
+        point.copy(target)
+        if(state.display){
+          const bone=chain[i]
+          bone.quaternion.copy(q)
+          bone.position.subVectors(v,axis.copy(guides[i]).applyQuaternion(q))
+          if(i===spans.length-1){
+            chain[i+1].quaternion.copy(q)
+            chain[i+1].position.subVectors(point,axis.copy(guides[i+1]).applyQuaternion(q))
+          }
+        }
+        v.copy(point)
       }
     }
   }
@@ -130,7 +203,7 @@ function pendulum(root,obj){
   const braid=obj.name==='Braid gravity hinge',lamp=obj.name==='Gravity pivot'
   const gold=obj.parent.name==='Sash tassel anchor'
   const socket=sensor(),x=spring(lamp?7:braid?14:18,.53),z=spring(lamp?7.6:braid?15:19,.46)
-  const pos=V(),dir=V(),q=new T.Quaternion(),local=new T.Matrix4()
+  const pos=V(),dir=V(),probe=V(),q=new T.Quaternion(),local=new T.Matrix4()
   const rest=braid?V(-9,-126,3).normalize():down
   return (state,dt)=>{
     local.identity()
@@ -139,24 +212,24 @@ function pendulum(root,obj){
       local.premultiply(o.matrix)
     }
     pos.copy(obj.position).applyMatrix4(local)
-    const {acceleration:a,velocity:v}=socket(pos,dt)
+    const {acceleration:a,velocity:v,relative}=socket(pos,dt,state.airflow)
     const {flow,wind,gait,air,impact}=state
     const load=1+.39*tanh(a.y/gravity)+.25*tanh(v.y/800)
-    const draft=flow+.18*wind.windLevel+.32*wind.gustEnergy
+    const draft=.69*flow+.12*wind.windLevel+.19*wind.gustEnergy+.32*tanh(-relative.z)
     const k=lamp?.24:gold?.56:braid?.59:.45
     const back=z((k*draft+.39*tanh(a.z/5200)+.17*gait-.54*impact
       +air*(.58-.65*tanh(v.y/810)))/load,dt)
     const spread=(braid?.39:gold?.02:.2)*air*(1-tanh(v.y/900))
-    const side=x((-.24*tanh(a.x/3900)+.14*wind.crossLevel+.11*gait-(lamp?0:(gold?.08:.23)*draft+spread))/load,dt)
+    const side=x((-.24*tanh(a.x/3900)+.08*wind.crossLevel+.17*tanh(relative.x)+.11*gait-(lamp?0:(gold?.08:.23)*draft+spread))/load,dt)
     q.setFromRotationMatrix(local).invert()
     dir.set(side,-1,-back).normalize()
     if(gold){
       // A swinging tassel can sweep back towards the hand after its
       // anchor has already cleared it. Slide the silk along the palm,
       // preserving the length of the pendulum and its free spring state.
-      for(const length of [36,62]){
-        const x=pos.x+length*dir.x
-        const safe=state.constrainArm(x,pos.y+length*dir.y,pos.z+length*dir.z,19)
+      for(let length=36;length<=62;length+=26){
+        probe.copy(pos).addScaledVector(dir,length)
+        const x=probe.x,safe=state.constrainArm(probe,19)
         if(safe>x){
           dir.x+=(safe-x)/length
           dir.normalize()
@@ -175,22 +248,24 @@ function pendulum(root,obj){
 
 export function actionPhysics(root,m,j,clothes,wind){
   const {mantle,mane,tiers,sash}=clothes
-  const cape=mantleSolver(mantle,m,response),robe=robeSolver(tiers,response)
-  const hair=hairSolver(mane),ribbon=ribbonSolver(sash,response)
+  const cape=mantleSolver(mantle,m),robe=robeSolver(tiers)
+  const hair=hairSolver(mane),ribbon=ribbonSolver(sash)
   const cuffs=[],pendulums=[],braid=[],flame=root.getObjectByName('Candlelight')
-  const sleeves={L:response(32,.54,.48),R:response(32,.54,.48)}
+  const sleeves=sides.map(id=>({id,solve:response(32,.54,.48),inflate:spring(27,.57),
+    elbow:'elbow'+id,wrist:'wrist'+id}))
   root.traverse(o=>{
     if(o.userData.pendulum)pendulums.push(pendulum(root,o))
     if(o.userData.cuff)cuffs.push(o)
     if(o.material===m.braid||o.name==='Braid tassel anchor')braid.push(o)
   })
-  const frames={},points={},probes={}
-  for(const name of Object.keys(j)){
+  const frames={},points={},probes={},ids=Object.keys(j)
+  for(const name of ids){
     frames[name]=new T.Matrix4()
     points[name]=V()
   }
-  for(const id of ['head','chest','spine','pelvis','elbowL','elbowR'])probes[id]=sensor()
-  const state={wind,points,frames,headDown:V(),flow:0}
+  for(const id of ['head','chest','spine','pelvis','elbowL','elbowR','wristL','wristR','kneeL','kneeR','hipL','hipR'])probes[id]=sensor()
+  const arm=armEnvelope(points)
+  const state={wind,points,frames,headDown:V(),flow:0,airflow:V(),constrainArm:arm}
   const invHead=new T.Matrix4()
   const smoothFlow=spring(13,.81)
   let fallSpeed=0,shock=0
@@ -199,46 +274,56 @@ export function actionPhysics(root,m,j,clothes,wind){
     wind.step(dt)
     // Joints are in parent-first order. Leave the scene's world matrices
     // untouched, even when five differently scaled rigs share a single plate.
-    for(const [id,bone] of Object.entries(j)){
+    // The gait is in place. Add the missing forward transport to the
+    // measured socket velocity when forming v_air - v_socket.
+    state.flow=sat(smoothFlow(p.slip,dt))
+    state.airflow.set(370*wind.crossLevel+135*wind.windLevel*sin(wind.dirAngle),
+      60*wind.gustEnergy,-1320*state.flow-390*wind.windLevel)
+    for(const id of ids){
+      const bone=j[id]
       bone.updateMatrix()
       const f=frames[id].copy(bone.matrix)
       if(bone.parent!==root)f.premultiply(frames[bone.parent.name])
       points[id].setFromMatrixPosition(f)
-      if(probes[id])state[id]=probes[id](points[id],dt)
+      if(probes[id])state[id]=probes[id](points[id],dt,state.airflow)
     }
     state.headDown.set(0,-1,0).transformDirection(invHead.copy(frames.head).invert())
-    state.flow=sat(smoothFlow(p.slip,dt))
     state.gait=p.beat*sat(2.7*p.slip)
     const clearance=Math.min(p.hL,p.hR)
-    const speed=state.chest.velocity.y
+    const verticalSpeed=state.chest.velocity.y
     // Ground reaction only after a substantial airborne drop. Keep the
     // impulse through the catch, then let the springs dissipate it.
     state.air=smooth((points.pelvis.y-542)/112)*smooth((clearance+5)/70)
-    fallSpeed=Math.max(fallSpeed*exp(-dt*4),-speed*state.air)
+    fallSpeed=Math.max(fallSpeed*exp(-dt*4),-verticalSpeed*state.air)
     shock*=exp(-dt*14)
     if(clearance<12&&fallSpeed>640&&state.chest.acceleration.y>0){
       shock=sat(fallSpeed/1050);fallSpeed=0
     }
     state.impact=shock
     state.pose=p
-    state.constrainArm=armEnvelope(points)
+    arm.update()
     // Solve garments strictly inside-out:
     // 1) Two-tier pleated skirt (inner underskirt -> outer tunic, publishes skirtOuter)
     // 2) Indigo sash tail (strictly outside skirtOuter & clear of right arm)
     // 3) Double-layer cape (strictly outside torso, bishop sleeves, skirtOuter, and velvet over organza)
     robe(state,dt);ribbon(state,dt);cape(state,dt);hair(state,dt)
-    for(const id of ['L','R']){
-      const b=sleeves[id](state['elbow'+id],state,dt)
+    for(const {id,solve,inflate,elbow,wrist} of sleeves){
+      const b=solve(state[elbow],state,dt)
+      const forearm=state[wrist],hinge=state[elbow]
+      const sweep=tanh((forearm.velocity.z-hinge.velocity.z)/710)
+      const bloom=inflate(.63*abs(sweep)+.41*b.free+.42*b.pulse.at(.78)+.29*b.pressure,dt)
       for(const o of cuffs)if(o.userData.cuff===id){
         wind.applyMorph(o)
         const w=o.morphTargetInfluences
         w[0]-=1.37*b.bounce+.87*b.free
-        w[3]+=.94*b.trail;w[4]+=.82*b.swing
+        w[1]+=.53*sweep+.32*b.pressure
+        w[3]+=.74*b.trail;w[4]+=.64*b.swing+.43*b.cross
+        w[5]+=bloom
       }
     }
     for(const obj of braid){
       if(obj.isMesh)wind.applyMorph(obj)
-      else wind.applyAnchor(obj)
+      else wind.applyAnchor(obj,dt)
     }
     for(const solve of pendulums)solve(state,dt)
     wind.applyFlame(flame,wind.time)
