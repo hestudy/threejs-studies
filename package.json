@@ -1,0 +1,17 @@
+{
+  "name": "2026-12-30-threejs-8a1427f0",
+  "version": "1.0.0",
+  "description": "",
+  "scripts": {
+    "render": "node render.mjs",
+    "start": "python3 -m http.server 8080 --bind 127.0.0.1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "playwright-core": "^1.66.1",
+    "three": "^0.188.0"
+  }
+}

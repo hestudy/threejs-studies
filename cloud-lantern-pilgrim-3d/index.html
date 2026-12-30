@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="icon" href="data:,">
+<title>Cloud-Lantern Pilgrim · Model study</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#172947;color:#fff2d3;overflow:hidden;font:14px/1.3 system-ui,sans-serif}
+canvas{display:block;width:100%;height:100%;touch-action:none}
+header,nav,aside{position:fixed;z-index:1}
+header{top:32px;left:36px;pointer-events:none;text-shadow:0 2px 7px #17264138}
+small{color:#ffcf78;font:600 10px system-ui;letter-spacing:.34em;text-transform:uppercase}
+h1{font:normal clamp(21px,2.3vw,38px) Georgia,serif;letter-spacing:.02em;margin:.25em 0}
+nav,aside{display:flex;align-items:center;gap:3px;background:#101b31d9;border:1px solid #ecd49e44;border-radius:12px;padding:5px;box-shadow:0 6px 26px #0c19332b;backdrop-filter:blur(14px)}
+nav{bottom:25px;left:50%;transform:translateX(-50%)}
+aside{top:28px;right:32px}
+button{font:500 13px/1.35 system-ui;background:transparent;color:#f4ebd9;border:0;padding:10px 14px;cursor:pointer;white-space:nowrap;border-radius:7px}
+button:hover{background:#f7deb31f}
+button[aria-pressed=true]{color:#172947;background:#f4dba1}
+button:disabled{opacity:.35;cursor:default}
+button:focus-visible{outline:2px solid #feac43}
+i{width:1px;height:21px;background:#ffecb445;margin:0 4px}
+.studio header{color:#1c314f;text-shadow:none}.studio small{color:#975624}
+.render header,.render nav,.render aside{display:none}
+@media(max-width:1020px){
+ header{top:18px;left:18px}aside{right:18px;top:18px}
+ button{padding:8px;font-size:12px}
+ nav{bottom:14px}
+}
+@media(max-width:800px){
+ header{width:100%;left:0;text-align:center}aside{top:87px;left:50%;right:auto;transform:translateX(-50%)}
+ nav{width:min(94vw,410px);flex-wrap:wrap;justify-content:center}
+ button{flex:1;padding:8px 6px}nav i{display:none}
+}
+
+#actions,#caption{display:none}
+.acting #pose{display:none}
+.acting:not(.render) #actions{display:flex;bottom:86px}
+#actions button{padding:8px 18px}
+#actions span{font-size:10px;opacity:.7;margin-right:7px}
+.reel #caption{display:block;position:fixed;top:49px;left:58px;color:#253959;font:23px Georgia,serif;letter-spacing:4px;z-index:1}
+#caption::before{content:"✦   CLOUD-LANTERN   /   MOTION";display:block;color:#9b5d22;font:600 11px system-ui;letter-spacing:3.2px;padding-bottom:10px;border-bottom:1px solid #b77d40aa;margin-bottom:12px}
+@media(max-width:1020px){.acting:not(.render) #actions{bottom:70px}#actions button{padding:8px 12px}}
+@media(max-width:800px){
+ aside{width:min(94vw,480px);flex-wrap:wrap;justify-content:center;top:81px}
+ aside i,#actions span{display:none}
+ nav[aria-label="View"]{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));width:min(96vw,480px)}
+ [data-view="portrait"]{grid-column:span 2}
+ nav button,aside button{font-size:11px;padding:9px 3px}
+ .acting:not(.render) #actions{bottom:106px;width:min(96vw,450px);flex-wrap:nowrap}
+ #actions button{padding:9px 4px;font-size:12px}
+ .render nav{display:none}
+}
+@media(max-width:370px){nav button,aside button{font-size:10px}}
+</style>
+<script type="importmap">
+{"imports":{"three":"../node_modules/three/build/three.module.js","three/addons/":"../node_modules/three/examples/jsm/"}}
+</script>
+</head>
+<body>
+<header><small>✦ &nbsp; Character study</small><h1>Cloud-Lantern Pilgrim</h1></header>
+<nav aria-label="View">
+  <button data-view="hero">Hero ¾</button>
+  <button data-view="actions">Actions</button><i></i>
+  <button data-view="character">Character</button>
+  <button data-view="front">Front</button>
+  <button data-view="side">Side</button>
+  <button data-view="back">Back</button><i></i>
+  <button data-view="prop">Staff</button>
+  <button data-view="portrait">Mask &amp; hair</button>
+  <button data-view="lantern">Lantern</button>
+</nav>
+<nav id="actions" aria-label="Actions">
+  <button data-action="stand" aria-keyshortcuts="1"><span>1</span>Stand</button>
+  <button data-action="walk" aria-keyshortcuts="2"><span>2</span>Walk</button>
+  <button data-action="run" aria-keyshortcuts="3"><span>3</span>Run</button>
+  <button data-action="jump" aria-keyshortcuts="4"><span>4</span>Jump</button>
+  <button data-action="crouch" aria-keyshortcuts="5"><span>5</span>Crouch</button>
+</nav>
+<div id="caption"></div>
+<aside aria-label="Display">
+  <button id="pose">Hero pose</button>
+  <button id="sky">Golden hour</button><i></i>
+  <button id="wind" title="Cycle wind strength (Calm / Breeze / Gale)">Wind: Breeze</button>
+  <button id="gust" title="Trigger a wind gust (Space)">Gust</button><i></i>
+  <button id="spin">Turntable</button>
+  <button id="wire">Wireframe</button>
+</aside>
+<script type="module" src="./main.js"></script>
+</body>
+</html>
