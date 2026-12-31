@@ -244,68 +244,464 @@ function pose(action,u,p){
   return rest(u,action==='crouch',p)
 }
 
-// The feet and pelvis transfer weight together. The ribs, hands and gaze
-// each finish a little later. Never interpolate bone matrices or IK results.
-const delay={}
-for(const k of ['lumbar','waistRoll','waistYaw','lean','twist','tilt','ribs','arm','spread','sweep','liftL','liftR','protractL','protractR'])delay[k]=.09
-for(const k of ['bend','inward','elbowOut','elbowBack','reach','raise','forward','neckPitch','neckYaw','neckRoll','suspension'])delay[k]=.155
-for(const k of ['staff','out','hook','wrist','pronate','deviate','fingers','look','nod','tip'])delay[k]=.212
+// Biomechanical kinematic chain tiers & context-sensitive causal lead-lag.
+// Proximal-to-distal propagation changes direction depending on whether a
+// transition is top-down (gaze/lean-led initiation), bottom-up (ground-reaction
+// braking & landing impact), or tight whole-body explosive preload (takeoff).
+const tier={}
+for(const k of ['lumbar','waistRoll','waistYaw','lean','twist','tilt','ribs','liftL','liftR','protractL','protractR'])tier[k]=1
+for(const k of ['arm','spread','sweep','bend','inward','reach','raise','forward','elbowOut','elbowBack','neckPitch','neckYaw','neckRoll','suspension'])tier[k]=2
+for(const k of ['staff','out','hook','wrist','pronate','deviate','fingers','look','nod','tip'])tier[k]=3
+
+const linearSpan=new Set([
+  'x','y','z','zL','zR','hL','hR','width','reach','raise','forward',
+  'ribs','suspension','liftL','liftR','protractL','protractR'
+])
+const gazeSet=new Set(['look','nod','neckPitch','neckYaw'])
+const postureLeadSet=new Set(['lean','lumbar','pelvisPitch'])
+const staffBraceSet=new Set(['out','staff','reach'])
+const sprintPumpSet=new Set(['lean','lumbar','pelvisPitch','arm','bend'])
+
+const bell=(x,a,p,b)=>pulse(x,a,p,p,b)
+
+function channelLag(k,kind){
+  const tr=tier[k]||0
+  if(kind==='takeoff')return tr===0||sprintPumpSet.has(k)||k==='spread'?0:tr===3?.068:.034
+  if(kind==='initiate'){
+    if(gazeSet.has(k))return 0
+    if(postureLeadSet.has(k))return .018
+    return [0.036,0.062,0.105,0.175][tr]
+  }
+  if(kind==='upshift'){
+    if(sprintPumpSet.has(k))return 0
+    if(gazeSet.has(k))return .02
+    return [0,0.052,0.095,0.155][tr]
+  }
+  if(kind==='descend'){
+    if(postureLeadSet.has(k)||k==='nod'||k==='look')return 0
+    if(staffBraceSet.has(k))return .028
+    return [0.03,0.072,0.125,0.185][tr]
+  }
+  if(kind==='ascend'){
+    if(k==='z'||k==='pelvisPitch')return 0
+    return [0.038,0.112,0.162,0.212][tr]
+  }
+  if(kind==='land')return [0,0.082,0.142,0.202][tr]
+  // 'downshift' and 'stop': bottom-up ground braking with distal whip follow-through
+  return [0,0.088,0.154,0.214][tr]
+}
+
+function transitionKind(from,to){
+  if(to==='jump')return 'takeoff'
+  if(from==='jump')return 'land'
+  if(gait(from)&&gait(to))return to==='run'?'upshift':'downshift'
+  if(!gait(from)&&gait(to))return 'initiate'
+  if(gait(from)&&!gait(to))return 'stop'
+  return to==='crouch'?'descend':'ascend'
+}
+
+function transitionLength(from,to,wait){
+  if(to==='jump')return from==='crouch'?.23:from==='run'?.20:.21
+  if(from==='jump'){
+    if(to==='crouch')return wait?.38:.46
+    if(to==='run')return .32
+    if(to==='walk')return .38
+    return .44
+  }
+  if(from==='walk'&&to==='run')return .36
+  if(from==='run'&&to==='walk')return .42
+  if(!gait(from)&&gait(to)){
+    if(from==='crouch')return to==='run'?.44:.52
+    return to==='run'?.36:.42
+  }
+  if(gait(from)&&!gait(to)){
+    if(to==='crouch')return from==='run'?.54:.56
+    return from==='run'?.52:.44
+  }
+  return to==='crouch'?.62:.56
+}
+
+// Quintic C2 inertialization velocity decay: zero value at tau=0 and tau=1,
+// exact unit slope d/dtau = 1 at tau=0, and zero 1st & 2nd derivatives at tau=1.
+function inertialDecay(tau){
+  if(tau<=0||tau>=1)return 0
+  const s=1-tau
+  return s*s*s*tau*(1+3*tau)
+}
+
+function copyPose(dst,src){
+  for(const k in src)dst[k]=src[k]
+  return dst
+}
 
 export class Locomotion {
   constructor(action='stand'){
     this.action=actions.includes(action)?action:'stand'
     this.phase=0
-    // Alternate two pose buffers. Only an interrupted cross-fade needs
-    // persistent snapshots of the previous channel values.
+    // Alternate two pose buffers with zero per-tick allocations. Track exact
+    // instantaneous channel velocities so any transition or rapid interruption
+    // preserves C1 position and velocity continuity across all 48 channels.
     this.value=pose(this.action,0,{})
-    this.spare={}
-    this.outgoing={}
+    this.spare=pose(this.action,0,{})
+    this.outgoing=pose(this.action,0,{})
+    this.held=pose(this.action,0,{})
+    this.velocity={}
+    this.inertVel={}
+    for(const k in this.value){
+      this.velocity[k]=0
+      this.inertVel[k]=0
+    }
+    this.dt=1/60
+    this.fade=null
+    this._fade={}
   }
   play(action){
     if(!actions.includes(action)||this.action===action)return
-    const from=this.action
+    const prevFade=this.fade
+    const pending=prevFade?.wait>0
+    // Resuming jump while an airborne retarget is still waiting in flight
+    // cancels the pending landing switch without disturbing the ballistic arc.
+    if(pending&&action==='jump'){
+      this.phase=prevFade.u
+      this.fade=null
+      this.action='jump'
+      return
+    }
+    const from=pending?'jump':this.action
+    const uFrom=pending?prevFade.u:this.phase
     // Finish the airborne trajectory even if another button is pressed.
     // Retargeting again in flight must not throw away this momentum.
-    const airborne=from==='jump'&&this.phase>=release&&this.phase<touch
-    const pending=this.fade?.wait>0
-    const cycle=!pending&&gait(from)&&gait(action)
-    const wait=airborne?(touch-this.phase)*durations.jump:pending?this.fade.wait:0
-    const length=action==='jump'?.22:action==='crouch'?(wait?.38:.64):from==='crouch'?.54:cycle?.35:.412
-    // If a switch interrupts an earlier blend, coast from the last two
-    // actual samples instead of snapping to the outgoing clip's phase.
-    const coast=!wait&&(this.fade||(from==='jump'&&this.phase<release))
-    this.fade={from:pending?'jump':from,u:pending?this.fade.u:this.phase,cycle,t:0,length,wait,
-      held:coast?{...this.value}:null,previous:coast&&this.previous?{...this.previous}:null,dt:this.dt}
-    if(!cycle)this.phase=0
+    const airborne=!pending&&from==='jump'&&this.phase>=release&&this.phase<touch
+    const wait=airborne?(touch-this.phase)*durations.jump:pending?prevFade.wait:0
+    const cycle=!pending&&!wait&&gait(from)&&gait(action)
+    const kind=transitionKind(from,action)
+    const length=transitionLength(from,action,wait>0)
+    // If a switch interrupts an earlier ground blend (or aborts a pre-takeoff
+    // jump gather), capture exact live pose + C1 channel velocities.
+    const coast=!wait&&(Boolean(prevFade)||(from==='jump'&&this.phase<release))
+    const curr=this.value
+    if(coast){
+      copyPose(this.held,curr)
+      for(const k in curr)this.inertVel[k]=this.velocity[k]||0
+    }
+
+    // Select biomechanically phase-matched entry phase on the incoming action:
+    // 1) walk <-> run: 0.5-periodic duty-factor warp aligns IC->IC and mid-stance->mid-stance
+    // 2) rest -> gait: unloads trailing/light leg directly into swing without stance foot-skate
+    // 3) jump -> gait: matches jump's forward-left / trailing-right touchdown into loading response
+    // 4) stand <-> crouch: preserves continuous breathing & lantern-glance phase
+    let nextPhase=0
+    let stanceSign=1
+    let swingSide='R'
+    if(cycle){
+      const s=sin(tau*uFrom)
+      const shift=(action==='run'?-.095:.095)*s*s
+      nextPhase=(uFrom+shift+1)%1
+    }else if(kind==='initiate'){
+      const weightRight=curr.x<-9
+      stanceSign=weightRight?-1:1
+      swingSide=weightRight?'L':'R'
+      if(action==='walk')nextPhase=weightRight?.76:.26
+      else nextPhase=weightRight?.64:.14
+    }else if(kind==='land'&&gait(action)){
+      nextPhase=action==='run'?.03:.08
+    }else if((from==='stand'&&action==='crouch')||(from==='crouch'&&action==='stand')){
+      nextPhase=uFrom
+    }
+
+    // For gait termination ('stop'), pick the braking plant leg vs. trailing collect leg
+    // so one boot anchors firmly to absorb kinetic energy while the other steps cleanly home.
+    let collectSide='R',plantSide='L',collectLift=0
+    if(kind==='stop'){
+      const restZL=action==='crouch'?21:24
+      const restZR=action==='crouch'?-11:-23
+      const scoreL=curr.hL*1.4+Math.abs(restZL-curr.zL)*.55
+      const scoreR=curr.hR*1.4+Math.abs(restZR-curr.zR)*.55
+      collectSide=scoreL>=scoreR?'L':'R'
+      plantSide=collectSide==='L'?'R':'L'
+      const dist=collectSide==='L'?Math.abs(restZL-curr.zL):Math.abs(restZR-curr.zR)
+      collectLift=Math.min(46,Math.max(12,dist*.24+(from==='run'?10:4)))
+    }
+
+    const f=this._fade
+    f.from=from
+    f.u=uFrom
+    f.cycle=cycle
+    f.kind=kind
+    f.t=0
+    f.length=length
+    f.wait=wait
+    f.coast=coast
+    f.stanceSign=stanceSign
+    f.swingSide=swingSide
+    f.collectSide=collectSide
+    f.plantSide=plantSide
+    f.collectLift=collectLift
+    this.fade=f
+    this.phase=nextPhase
     this.action=action
   }
   step(dt){
-    const f=this.fade,action=this.action
+    const prev=this.value
     const out=dt>0?this.spare:this.value
-    if(dt>0){this.spare=this.previous=this.value;this.dt=dt}
+    if(dt>0){this.spare=prev;this.dt=dt}
+    const totalDt=dt
+    const f=this.fade,action=this.action
     if(f?.wait>0){
       const airborne=Math.min(f.wait,dt)
       f.wait-=airborne
       f.u+=airborne/durations.jump
       dt-=airborne
-      if(dt<=0)return this.value=jump(f.u,out)
+      if(dt<=0){
+        jump(f.u,out)
+        if(totalDt>0){
+          const inv=1/totalDt
+          for(const k in out)this.velocity[k]=(out[k]-prev[k])*inv
+        }
+        return this.value=out
+      }
     }
     let rate=1/durations[action]
-    if(f?.cycle)rate=mix(1/durations[f.from],rate,smooth((f.t+.5*dt)/f.length))
+    if(f){
+      const midT=sat((f.t+.5*dt)/f.length)
+      if(f.cycle){
+        rate=mix(1/durations[f.from],rate,smooth(midT))
+      }else if(f.kind==='initiate'){
+        // First push-off stride accelerates smoothly from deliberate launch into full cadence
+        rate*=mix(action==='run'?.78:.84,1,smooth(midT))
+      }
+    }
     this.phase=(this.phase+dt*rate)%1
     const next=pose(action,this.phase,out)
     if(f){
-      f.u=f.cycle?this.phase:f.from==='jump'?Math.min(1,f.u+dt/durations.jump):(f.u+dt/durations[f.from])%1
-      const src=f.held||pose(f.from,f.u,this.outgoing),t=(f.t+=dt)/f.length
-      const drift=f.held&&f.previous ? .048*(1-Math.exp(-f.t/.048))/f.dt:0
-      for(const k in next){
-        const lag=delay[k]||0
-        const v=drift?src[k]+(src[k]-f.previous[k])*drift:src[k]
-        next[k]=mix(v,next[k],wave(t,lag,.827+.816*lag))
+      const t=(f.t+=dt)/f.length
+      const tNorm=sat(t)
+      if(!f.coast){
+        if(f.cycle){
+          // Advance outgoing gait at the shared blended cadence from its own start phase
+          // so duty-factor phase alignment stays C1-continuous with zero t=0 snap.
+          f.u=(f.u+dt*rate)%1
+        }else if(f.kind==='stop'){
+          // Braking gait decelerates cadence smoothly to rest instead of treadmill-running
+          const brakeCadence=1-smooth(sat(tNorm*1.12))
+          f.u=(f.u+dt*brakeCadence/durations[f.from])%1
+        }else if(f.from==='jump'){
+          if(action==='crouch'&&f.u>=touch){
+            // Ease outgoing jump smoothly to a halt right at the impact trough (u=0.807)
+            // so landing momentum flows straight down into crouch without bouncing back up.
+            const troughEase=1-smooth(sat((f.u-touch)/(.807-touch)))
+            f.u=Math.min(.807,f.u+(dt/durations.jump)*troughEase)
+          }else{
+            f.u=Math.min(1,f.u+dt/durations.jump)
+          }
+        }else{
+          f.u=(f.u+dt/durations[f.from])%1
+        }
       }
+      const src=f.coast?this.held:pose(f.from,f.u,this.outgoing)
+      const crouchTakeoff=!f.coast&&f.kind==='takeoff'&&f.from==='crouch'
+      const crouchSrcY=src.y,jumpTargetY=next.y
+      const targetZL=next.zL,targetZR=next.zR
+      const targetSplayL=next.splayL,targetSplayR=next.splayR
+
+      for(const k in next){
+        const lag=channelLag(k,f.kind)
+        const w=wave(tNorm,lag,Math.min(1,.83+.78*lag))
+        let val=mix(src[k],next[k],w)
+        if(f.coast){
+          const span=f.length*Math.min(1,.46+1.15*lag)
+          const tauK=sat(f.t/span)
+          if(tauK<1){
+            const rawImpulse=this.inertVel[k]*span
+            const cap=linearSpan.has(k)?210:.82
+            const impulse=cap*Math.tanh(rawImpulse/cap)
+            val+=impulse*inertialDecay(tauK)
+          }
+        }
+        next[k]=val
+      }
+
+      // Squat-jump from crouch: coil slightly deeper (324 -> ~311) then drive monotonically
+      // upward into thrust (410 -> 596), eliminating standing-start double-pump (324->425->409).
+      if(crouchTakeoff){
+        const baseY=this.phase<.128?mix(crouchSrcY,409,wave(tNorm,.22,1)):jumpTargetY
+        next.y=mix(baseY,jumpTargetY,wave(tNorm,.72,1))-13*bell(tNorm,0,.26,.74)
+      }
+
+      // ======================================================================
+      // Biomechanical Transition Synergies & Anti-Skate Footwork
+      // Every bell(tNorm, a, p, b) has 0 value & 0 slope at tNorm=0 and tNorm=1.
+      // ======================================================================
+      const kind=f.kind
+      if(kind==='initiate'){
+        const fast=action==='run'
+        const fromCrouch=f.from==='crouch'
+        const preload=bell(tNorm,0,.24,.64)
+        const drive=bell(tNorm,0,.32,.86)
+        const stepBoost=bell(tNorm,.08,.40,.82)
+        if(fromCrouch){
+          // Sprinter / hiker diagonal drive out of crouch: stay low while hips surge forward
+          next.y-=(fast?26:15)*preload
+          next.z+=(fast?26:17)*drive
+          next.lean+=(fast?.135:.082)*drive
+          next.lumbar+=(fast?.088:.052)*drive
+          next.pelvisPitch+=(fast?.045:.028)*drive
+          next.nod-=(fast?.055:.036)*drive
+          next['h'+f.swingSide]+=(fast?28:18)*stepBoost
+        }else{
+          // Quiet-stance APA: COM shifts onto stance foot, ankle/trunk lean leads first stride
+          next.y-=(fast?21:9)*preload
+          next.x+=f.stanceSign*(fast?10:7.5)*preload
+          next.bank-=f.stanceSign*.022*preload
+          next.z+=(fast?14:6)*drive
+          next.lean+=(fast?.128:.046)*drive
+          next.lumbar+=(fast?.078:.028)*drive
+          next.pelvisPitch+=(fast?.048:.018)*drive
+          next.neckPitch+=(fast?.042:.015)*drive
+          next.bend+=(fast?.17:.065)*drive
+          next.forward+=(fast?16:7)*drive
+          next['h'+f.swingSide]+=(fast?24:13)*stepBoost
+        }
+      }else if(kind==='upshift'){
+        // Walk -> Run: stance push-off compression + forward lean + rapid elbow fold
+        const preload=bell(tNorm,0,.24,.58)
+        const surge=bell(tNorm,0,.32,.86)
+        next.y-=13*preload
+        next.z+=8*surge
+        next.lean+=.076*surge
+        next.lumbar+=.045*surge
+        next.pelvisPitch+=.028*surge
+        next.bend+=.15*surge
+        next.forward+=10*surge
+      }else if(kind==='downshift'){
+        // Run -> Walk: braking knee cushion + upper-body forward momentum carry & settle
+        const brake=bell(tNorm,0,.30,.78)
+        const recoil=bell(tNorm,.42,.72,1)
+        next.y-=16*brake
+        next.z-=10*brake
+        next.lean+=.066*brake-.02*recoil
+        next.lumbar+=.042*brake-.012*recoil
+        next.nod+=.046*brake-.014*recoil
+        next.arm-=.11*brake
+        next.spread+=.06*brake
+        next.forward+=15*brake
+        next.staff+=.06*brake
+      }else if(kind==='stop'){
+        // Gait -> Stand/Crouch: ground-reaction braking sink + conserved upper-body momentum
+        // overshoot & upright recoil + single-leg braking plant with trailing collect step
+        const fromRun=f.from==='run'
+        const toCrouch=action==='crouch'
+        const brake=bell(tNorm,0,.28,.74)
+        const recoil=bell(tNorm,.46,.76,1)
+        next.y-=(fromRun?(toCrouch?16:26):(toCrouch?8:10))*brake-(toCrouch?0:(fromRun?4:2)*recoil)
+        next.z-=(fromRun?18:8)*brake
+        next.width+=(fromRun?7:3)*brake
+        next.pelvisPitch+=(fromRun?.044:.018)*brake
+        next.lean+=(fromRun?.112:.042)*brake-(fromRun?.030:.011)*recoil
+        next.lumbar+=(fromRun?.070:.026)*brake-(fromRun?.018:.007)*recoil
+        next.neckPitch+=(fromRun?.052:.020)*brake
+        next.nod+=(fromRun?.065:.025)*brake-(fromRun?.020:.008)*recoil
+        next.arm-=(fromRun?.20:.075)*brake-(fromRun?.055:.018)*recoil
+        next.spread+=(fromRun?.11:.042)*brake
+        next.forward+=(fromRun?21:9)*brake-(fromRun?6:2)*recoil
+        next.out+=(fromRun?.105:.04)*brake
+        next.staff+=(fromRun?.082:.03)*brake-(fromRun?.025:.009)*recoil
+
+        // Plant braking foot early; lift trailing collect foot in a clean non-skating step arc
+        const plantHold=1-wave(tNorm,0,.28)
+        next['h'+f.plantSide]*=plantHold
+        const collectArc=bell(tNorm,.24,.55,.88)
+        next['h'+f.collectSide]=next['h'+f.collectSide]*(1-wave(tNorm,0,.24))+f.collectLift*collectArc
+        next['foot'+f.collectSide]-=.075*collectArc
+      }else if(kind==='descend'){
+        // Stand -> Crouch: hip-hinge counterbalance lead + staff tripod brace + bottom cushion
+        // + strictly disjoint staggered foot-widening micro-steps (min(hL, hR) === 0 always!)
+        const hinge=bell(tNorm,0,.34,.82)
+        const cushion=bell(tNorm,.46,.74,.98)
+        const stepL=bell(tNorm,.04,.24,.44)
+        const stepR=bell(tNorm,.46,.66,.86)
+        next.lean+=.064*hinge
+        next.lumbar+=.044*hinge
+        next.pelvisPitch+=.034*hinge
+        next.nod-=.032*hinge
+        next.out+=.078*hinge
+        next.y-=7*cushion
+        if(!f.coast){
+          const wL=wave(tNorm,.04,.44),wR=wave(tNorm,.46,.86)
+          next.zL=mix(src.zL,targetZL,wL);next.splayL=mix(src.splayL,targetSplayL,wL)
+          next.zR=mix(src.zR,targetZR,wR);next.splayR=mix(src.splayR,targetSplayR,wR)
+        }
+        next.hL+=10.5*stepL;next.footL-=.042*stepL;next.x-=6*stepL
+        next.hR+=12*stepR;next.footR-=.048*stepR;next.x+=6*stepR
+      }else if(kind==='ascend'){
+        // Crouch -> Stand: "Nose-over-Toes" flexion-momentum forward COM transfer & staff press
+        // before leg extension, sequential spinal uncurl, and staggered stance-narrowing steps
+        const prep=bell(tNorm,0,.24,.58)
+        const coil=bell(tNorm,0,.16,.40)
+        const crest=bell(tNorm,.58,.82,1)
+        const stepL=bell(tNorm,.06,.25,.44)
+        const stepR=bell(tNorm,.47,.66,.86)
+        next.y+=-10*coil+4.5*crest
+        next.z+=22*prep
+        next.lean+=.090*prep-.018*crest
+        next.lumbar+=.056*prep
+        next.nod+=.040*prep
+        next.raise-=10*prep
+        next.ribs+=2.2*crest
+        if(!f.coast){
+          const wL=wave(tNorm,.06,.44),wR=wave(tNorm,.47,.86)
+          next.zL=mix(src.zL,targetZL,wL);next.splayL=mix(src.splayL,targetSplayL,wL)
+          next.zR=mix(src.zR,targetZR,wR);next.splayR=mix(src.splayR,targetSplayR,wR)
+        }
+        next.hL+=10*stepL;next.footL-=.04*stepL;next.x-=5.5*stepL
+        next.hR+=11.5*stepR;next.footR-=.045*stepR;next.x+=5.5*stepR
+      }else if(kind==='takeoff'){
+        // Approach momentum carry into countermovement gather
+        if(gait(f.from)){
+          const fast=f.from==='run'
+          const vaultImp=bell(tNorm,0,.44,1)
+          next.y-=(fast?13:6)*bell(tNorm,0,.40,.92)
+          next.z+=(fast?16:8)*vaultImp
+          next.lean+=(fast?.082:.044)*vaultImp
+          next.lumbar+=(fast?.048:.026)*vaultImp
+        }else if(f.from==='crouch'){
+          const launchImp=bell(tNorm,0,.45,1)
+          next.lean+=.058*launchImp
+          next.z+=14*launchImp
+        }
+      }else if(kind==='land'){
+        if(gait(action)){
+          // Jump -> Walk/Run: plyometric stretch-shortening roll-out into stride
+          const fast=action==='run'
+          const cushion=bell(tNorm,0,.26,.66)
+          const roll=bell(tNorm,0,.34,.88)
+          next.y-=(fast?18:14)*cushion
+          next.z+=(fast?14:10)*roll
+          next.lean+=(fast?.085:.062)*roll
+          next.lumbar+=.046*roll
+          next.pelvisPitch+=.028*roll
+        }else if(action==='crouch'){
+          // Jump -> Crouch: deep shock-absorbing drop-crouch with disjoint foot widening
+          const absorb=bell(tNorm,.08,.38,.86)
+          const stepL=bell(tNorm,.06,.24,.42)
+          const stepR=bell(tNorm,.45,.62,.80)
+          next.y-=17*absorb
+          next.lean+=.072*absorb
+          next.lumbar+=.045*absorb
+          next.nod+=.055*absorb
+          next.out+=.075*absorb
+          next.hL+=8.5*stepL
+          next.hR+=9.5*stepR
+        }
+      }
+
       next.hL=Math.max(0,next.hL);next.hR=Math.max(0,next.hR)
       next.slip=sat(next.slip);next.fold=sat(next.fold)
       if(t>=1)this.fade=null
+    }
+    if(totalDt>0){
+      const inv=1/totalDt
+      for(const k in next)this.velocity[k]=(next[k]-prev[k])*inv
     }
     return this.value=next
   }

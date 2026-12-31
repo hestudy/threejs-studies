@@ -12,7 +12,7 @@
 
 | 部位 | 代码入口 | 行为 |
 | --- | --- | --- |
-| 动作与时钟 | `motions.js` 的 `Locomotion`，`rig.js` 的 `articulation`、`riggedCharacter` | 以 60 Hz 推进动作、IK 和布料，保留不足一帧的时间。姿态双缓冲，复用 IK 工作向量和足底采样。 |
+| 动作与时钟 | `motions.js` 的 `Locomotion`，`rig.js` 的 `articulation`、`riggedCharacter` | 以 60 Hz 推进动作、IK 和布料，保留不足一帧的时间。姿态双缓冲，复用 IK 工作向量和足底采样。动作切换采用五次 $C^1$/$C^2$ 速度连续惯性化、情境化近端-远端发力因果时序、步态占空比相位对齐及防滑踏步/制动收步生物力学。 |
 | 受力 | `dynamics.js` 的 `spring`、`wave`、`drag`、`response` | 隐式阻尼弹簧，五级延迟传递，按跳跃弧线标定模型重力。下降时气流进入布面下方，触地后冲击衰减。 |
 | 头发 | `cloth-physics.js` 的 `sensor`、`rotationSensor`、`hairSolver` | 四元数差分求头部角速度。每段分别弯曲、侧摆、受风、接触衣领后恢复段长。前额固定，后颈较重，外层发梢更易颤动。 |
 | 辫子与流苏 | `cloth-physics.js` 的 `pendulum`，`physics.js` 的 `applyAnchor`、`applyPendulum` | 辫子和珠穗逐级跟随挂点惯性，金穗避让手掌。展示版用时间归一化的挂点加速度。 |

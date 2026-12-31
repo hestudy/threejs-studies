@@ -411,6 +411,11 @@ export function createPilgrim({
     jumpDirZ: 0,
     jumpTakeoffSpeed: 0,
     jumpLift: 0,
+    accelFwd: 0,
+    accelLat: 0,
+    turnBank: 0,
+    steerLead: 0,
+    cutImpulse: 0,
     footDownL: true,
     footDownR: true,
     // Live tracked limb world kinematics
@@ -542,6 +547,52 @@ export function createPilgrim({
       p.wrist += (0.14 + skimWave * 0.8) * brush;
       p.pronate += 0.24 * brush;
       p.fingers = Math.max(0.03, p.fingers - 0.09 * brush);
+    }
+
+    // 4. World-Space Steering, Centripetal Banking, Plant-and-Cut Pivot & Inertial Pitch:
+    //    Top-down cranio-caudal gaze/head/thorax lead into turns, inward COM banking (v*omega/g),
+    //    athletic hip sink during >100° sharp reversals, and acceleration/braking posture coupling.
+    const steer = state.steerLead;
+    if (Math.abs(steer) > 0.002) {
+      p.look += 0.22 * steer;
+      p.neckYaw += 0.17 * steer;
+      p.twist += 0.14 * steer;
+      p.waistYaw += 0.075 * steer;
+    }
+
+    const bank = state.turnBank;
+    if (Math.abs(bank) > 0.002 && !state.isAirborne) {
+      // +bank = turning left (+X): shift COM inward (+X) and lean upper chain inward (-Z Euler)
+      p.x += 17 * bank;
+      p.bank -= 0.21 * bank;
+      p.waistRoll -= 0.25 * bank;
+      p.tilt -= 0.36 * bank;
+      p.neckRoll -= 0.13 * bank;
+      p.spread += 0.15 * Math.abs(bank);
+      p.out += 0.09 * Math.max(0, -bank) + 0.045 * Math.abs(bank);
+    }
+
+    const cut = state.cutImpulse;
+    if (cut > 0.004 && !state.isAirborne) {
+      p.y -= 23 * cut;
+      p.width += 8 * cut;
+      p.lean += 0.088 * cut;
+      p.lumbar += 0.058 * cut;
+      p.pelvisPitch += 0.038 * cut;
+      p.fold = sat(p.fold + 0.16 * cut);
+    }
+
+    if (!state.isAirborne && Math.abs(state.accelFwd) > 0.05) {
+      const af = state.accelFwd;
+      if (af > 0) {
+        const accelLean = clamp(af * 0.0095, 0, 0.095);
+        p.lean += accelLean;
+        p.lumbar += accelLean * 0.58;
+        p.pelvisPitch += accelLean * 0.34;
+      } else {
+        // World-space deceleration sink reinforces Locomotion's braking absorption
+        p.y -= Math.min(15, -af * 1.05);
+      }
     }
 
     return p;
@@ -929,6 +980,11 @@ export function createPilgrim({
       state.wasAirborne = false;
       state.justLanded = false;
       state.jumpLift = 0;
+      state.accelFwd = 0;
+      state.accelLat = 0;
+      state.turnBank = 0;
+      state.steerLead = 0;
+      state.cutImpulse = 0;
       state.wetHeight = 0;
       state.wetness = 0;
       state.waterlogSaturation = 0;
@@ -967,7 +1023,7 @@ export function createPilgrim({
 
       if (state.wadeDepth > DEEP_WATER_CROUCH_LIMIT) {
         state.crouched = false;
-      } else if (crouchToggled && rig.motion.action !== 'jump') {
+      } else if (crouchToggled) {
         state.crouched = !state.crouched;
       }
       if ((moving || jumpPressed) && state.crouched) {
@@ -981,7 +1037,14 @@ export function createPilgrim({
         if (moving) {
           state.jumpDirX = moveX / moveMag;
           state.jumpDirZ = moveZ / moveMag;
-          state.jumpTakeoffSpeed = sprinting ? RUN_SPEED : WALK_SPEED;
+          state.jumpTakeoffSpeed = Math.max(
+            state.speed,
+            (sprinting ? RUN_SPEED : WALK_SPEED) * 0.78
+          );
+        } else if (state.speed > 0.35) {
+          state.jumpDirX = state.vx / state.speed;
+          state.jumpDirZ = state.vz / state.speed;
+          state.jumpTakeoffSpeed = state.speed;
         } else {
           state.jumpDirX = Math.sin(state.yaw);
           state.jumpDirZ = Math.cos(state.yaw);
@@ -1033,6 +1096,10 @@ export function createPilgrim({
       let desiredVx = 0;
       let desiredVz = 0;
       let animRate = 1.0;
+      let targetSteerLead = 0;
+
+      state.cutImpulse *= Math.exp(-dt * 6.5);
+      if (state.cutImpulse < 0.002) state.cutImpulse = 0;
 
       if (rig.motion.action === 'jump') {
         const ph = rig.motion.phase;
@@ -1050,13 +1117,21 @@ export function createPilgrim({
             const dirX = moveX / moveMag;
             const dirZ = moveZ / moveMag;
             const targetYaw = Math.atan2(dirX, dirZ);
-            state.yaw += shortestAngleDelta(state.yaw, targetYaw) * Math.min(1, dt * 11 * turnRateScale);
-            const preSpeed = (sprinting ? RUN_SPEED : WALK_SPEED) * 0.45 * envSpeedFactor;
+            const yawErr = shortestAngleDelta(state.yaw, targetYaw);
+            targetSteerLead = clamp(yawErr, -0.85, 0.85);
+            state.yaw += yawErr * Math.min(1, dt * 11 * turnRateScale);
+            // Preserve horizontal run-up momentum during plant & takeoff (~85%) instead of braking to 45%
+            const targetRunUp = (sprinting ? RUN_SPEED : WALK_SPEED) * envSpeedFactor;
+            const preSpeed = Math.max(state.speed * 0.86, targetRunUp * 0.84);
             desiredVx = dirX * preSpeed;
             desiredVz = dirZ * preSpeed;
             state.jumpDirX = dirX;
             state.jumpDirZ = dirZ;
-            state.jumpTakeoffSpeed = sprinting ? RUN_SPEED : WALK_SPEED;
+            state.jumpTakeoffSpeed = Math.max(preSpeed, targetRunUp * 0.92);
+          } else if (state.jumpTakeoffSpeed > 0.2) {
+            const carry = state.jumpTakeoffSpeed * 0.72;
+            desiredVx = state.jumpDirX * carry;
+            desiredVz = state.jumpDirZ * carry;
           }
         } else if (state.isAirborne) {
           const airT = sat((ph - JUMP_RELEASE) / (JUMP_TOUCH - JUMP_RELEASE));
@@ -1065,13 +1140,16 @@ export function createPilgrim({
             const dirX = moveX / moveMag;
             const dirZ = moveZ / moveMag;
             const targetYaw = Math.atan2(dirX, dirZ);
-            state.yaw += shortestAngleDelta(state.yaw, targetYaw) * Math.min(1, dt * 6.5);
-            const airSpeed = sprinting ? 5.35 : 3.65;
-            desiredVx = dirX * airSpeed;
-            desiredVz = dirZ * airSpeed;
+            const yawErr = shortestAngleDelta(state.yaw, targetYaw);
+            targetSteerLead = clamp(yawErr * 0.7, -0.65, 0.65);
+            state.yaw += yawErr * Math.min(1, dt * 5.6);
+            const maxAirSpeed = (sprinting ? 5.18 : 3.45) * lerp(0.75, 1, envSpeedFactor);
+            const airSpeed = Math.max(state.jumpTakeoffSpeed * 0.94, maxAirSpeed * 0.88);
+            desiredVx = dirX * Math.min(5.35, airSpeed);
+            desiredVz = dirZ * Math.min(5.35, airSpeed);
           } else if (state.jumpTakeoffSpeed > 0) {
-            desiredVx = state.jumpDirX * state.jumpTakeoffSpeed * 0.85;
-            desiredVz = state.jumpDirZ * state.jumpTakeoffSpeed * 0.85;
+            desiredVx = state.jumpDirX * state.jumpTakeoffSpeed * 0.88;
+            desiredVz = state.jumpDirZ * state.jumpTakeoffSpeed * 0.88;
           }
         } else {
           state.jumpLift = 0;
@@ -1079,14 +1157,20 @@ export function createPilgrim({
             const dirX = moveX / moveMag;
             const dirZ = moveZ / moveMag;
             const targetYaw = Math.atan2(dirX, dirZ);
-            state.yaw += shortestAngleDelta(state.yaw, targetYaw) * Math.min(1, dt * 9 * turnRateScale);
-            const landSpeed = (sprinting ? RUN_SPEED : WALK_SPEED) * 0.55 * envSpeedFactor;
+            const yawErr = shortestAngleDelta(state.yaw, targetYaw);
+            targetSteerLead = clamp(yawErr, -0.9, 0.9);
+            state.yaw += yawErr * Math.min(1, dt * 9.5 * turnRateScale);
+            // Plyometric roll-out: preserve ~78% horizontal speed through landing compression into next stride
+            const landSpeed = (sprinting ? RUN_SPEED : WALK_SPEED) * 0.78 * envSpeedFactor;
             desiredVx = dirX * landSpeed;
             desiredVz = dirZ * landSpeed;
-            if (ph >= 0.81) {
+            if (ph >= 0.78) {
               rig.play(sprinting ? 'run' : 'walk');
             }
-          } else if (ph >= 0.94) {
+          } else if (state.crouched) {
+            // Immediate drop-crouch upon touchdown absorbs landing directly into low squat
+            rig.play('crouch');
+          } else if (ph >= 0.93) {
             rig.play('stand');
           }
         }
@@ -1099,21 +1183,40 @@ export function createPilgrim({
           const dirX = moveX / moveMag;
           const dirZ = moveZ / moveMag;
           const targetYaw = Math.atan2(dirX, dirZ);
-          state.yaw += shortestAngleDelta(state.yaw, targetYaw) * Math.min(1, dt * 11.5 * turnRateScale);
+          const yawErr = shortestAngleDelta(state.yaw, targetYaw);
+          targetSteerLead = clamp(yawErr, -1.05, 1.05);
 
-          const baseSpeed = (sprinting ? RUN_SPEED : WALK_SPEED) * moveMag * envSpeedFactor;
+          // Plant-and-cut pivot biomechanics when reversing direction (>95°) at speed
+          if (Math.abs(yawErr) > 1.65 && state.speed > 1.45) {
+            const rev = smooth01((Math.abs(yawErr) - 1.55) / 1.15) * sat(state.speed / 2.8);
+            state.cutImpulse = Math.max(state.cutImpulse, rev);
+          }
+
+          const pivotTurnBoost = 1 + 0.42 * state.cutImpulse;
+          state.yaw += yawErr * Math.min(1, dt * 11.5 * turnRateScale * pivotTurnBoost);
+
+          const cutSpeedMod = lerp(1.0, 0.34, state.cutImpulse);
+          const targetSteadySpeed = (sprinting ? RUN_SPEED : WALK_SPEED) * moveMag * envSpeedFactor;
+          const baseSpeed = targetSteadySpeed * cutSpeedMod;
           desiredVx = dirX * baseSpeed;
           desiredVz = dirZ * baseSpeed;
           rig.play(sprinting ? 'run' : 'walk');
-          // Because stride length contracts in water/rice, cadence only drops moderately!
-          animRate = (sprinting ? 1.38 : 1.28) * lerp(0.82, 1, sat(envSpeedFactor));
+          // Couple stride cadence to live velocity ramp + environmental drag so startups & cuts feel weighted
+          const speedRatio = sat(state.speed / Math.max(0.5, targetSteadySpeed));
+          const baseCadence = sprinting ? lerp(0.98, 1.38, speedRatio) : lerp(0.90, 1.28, speedRatio);
+          animRate = baseCadence * lerp(0.82, 1, sat(envSpeedFactor));
         } else {
           rig.play(state.crouched ? 'crouch' : 'stand');
         }
       }
 
-      // Hydrodynamic added mass increases effective inertia in deep water
-      const baseAccel = state.isAirborne ? 8.5 : moving ? 14.0 : 16.0;
+      state.steerLead = lerp(state.steerLead, targetSteerLead, Math.min(1, dt * 14));
+
+      // Hydrodynamic added mass increases effective inertia in deep water;
+      // airborne trajectory has lower horizontal traction to obey ballistic momentum conservation.
+      const prevVx = state.vx;
+      const prevVz = state.vz;
+      const baseAccel = state.isAirborne ? 5.6 : moving ? 13.5 : 15.0;
       const accelRate = baseAccel / addedMassFactor;
       state.vx = lerp(state.vx, desiredVx, Math.min(1, dt * accelRate));
       state.vz = lerp(state.vz, desiredVz, Math.min(1, dt * accelRate));
@@ -1204,6 +1307,18 @@ export function createPilgrim({
       );
 
       state.yawRate = shortestAngleDelta(prevYaw, state.yaw) / Math.max(dt, 1e-4);
+      const rawAx = (actualDx / Math.max(dt, 1e-4) - prevVx) / Math.max(dt, 1e-4);
+      const rawAz = (actualDz / Math.max(dt, 1e-4) - prevVz) / Math.max(dt, 1e-4);
+      const localAfwd = rawAx * sinY + rawAz * cosY;
+      const localAlat = rawAx * cosY - rawAz * sinY;
+      state.accelFwd = lerp(state.accelFwd, clamp(localAfwd, -18, 18), Math.min(1, dt * 11));
+      state.accelLat = lerp(state.accelLat, clamp(localAlat, -15, 15), Math.min(1, dt * 11));
+
+      const targetBank = state.isAirborne
+        ? 0
+        : clamp((state.speed * state.yawRate) / 15.5, -0.32, 0.32);
+      state.turnBank = lerp(state.turnBank, targetBank, Math.min(1, dt * 10));
+
       const submergeRatio = smooth01((liveSubmerge - 0.18) / 0.65);
 
       const windSample = wind?.sampleAt ? wind.sampleAt(state.x, state.z) : null;
@@ -1271,6 +1386,11 @@ export function createPilgrim({
       state.crouched = false;
       state.isAirborne = false;
       state.jumpLift = 0;
+      state.accelFwd = 0;
+      state.accelLat = 0;
+      state.turnBank = 0;
+      state.steerLead = 0;
+      state.cutImpulse = 0;
       const sup = supportSurfaceAt(x, z, onBridge);
       state.groundY = sup.y;
       state.standingRock = sup.rock;
