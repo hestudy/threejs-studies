@@ -4,10 +4,17 @@ import {plantRice} from './rice.js'
 import {createStream,channelDepth} from './water.js'
 import {createPilgrim} from './pilgrim.js'
 import {createStoneRegistry,createRiceInteraction,createWaterEffects} from './interactions.js'
+const params=new URLSearchParams(location.search)
+const renderMode=params.has('render')
+const isMobileDevice=!renderMode&&Boolean(
+ window.matchMedia?.('(pointer: coarse)').matches||
+ (navigator.maxTouchPoints>0&&/Android|iPhone|iPad|iPod|Mobile|MicroMessenger/i.test(navigator.userAgent))
+)
+const stageRoot=document.getElementById('stage-root')||document.body
 const scene=new T.Scene(), camera=new T.PerspectiveCamera(30,16/9,.2,160)
 camera.position.set(0,32,46);camera.lookAt(0,0,0)
 const renderer=new T.WebGLRenderer({antialias:true,preserveDrawingBuffer:true})
-renderer.setSize(1920,1080,false);document.body.append(renderer.domElement)
+renderer.setSize(1920,1080,false);stageRoot.append(renderer.domElement)
 scene.background=new T.Color(0xffefcc)
 scene.fog=new T.Fog(0xffe6ba,52,101)
 renderer.shadowMap.enabled=true
@@ -16,7 +23,8 @@ scene.add(new T.HemisphereLight(0xfff6ef,0x938ab0,1.36))
 const sun=new T.DirectionalLight(0xffedbd,2.53)
 sun.position.set(-37,38,5);sun.castShadow=true
 Object.assign(sun.shadow.camera,{left:-38,right:38,top:38,bottom:-38,near:1,far:110})
-sun.shadow.mapSize.set(4096,4096);sun.shadow.normalBias=.035;sun.shadow.bias=-.00016;sun.shadow.radius=2
+const shadowRes=isMobileDevice?2048:4096
+sun.shadow.mapSize.set(shadowRes,shadowRes);sun.shadow.normalBias=.035;sun.shadow.bias=-.00016;sun.shadow.radius=2
 scene.add(sun)
 let seed=821
 function r(){seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296}
@@ -34,8 +42,6 @@ function h(x,z){
 const trail=z=>5.5+3.15*sin(z*.28+.12)+.11*z
 const lane=x=>3.4-2.1*sin((x+7)*.24)
 function road(x,z){return min(abs(x-trail(z))*.89-1.03,x<9?abs(z-lane(x))-.84:99,(yard(x,z)-4.6)*.85)}
-const params=new URLSearchParams(location.search)
-const renderMode=params.has('render')
 const windUniforms={
  uTime:{value:0},
  uWind:{value:renderMode?0:1},
@@ -465,7 +471,7 @@ if(renderMode){
    scene,renderer,getHeight:h,getDeck:deck,getLane:lane,river,width,colliders,wind,
    stoneRegistry,riceInteraction,waterEffects
   })
-  attachControls({scene,camera,renderer,getHeight:h,getDeck:deck,getLane:lane,wind,pilgrim})
+  attachControls({scene,camera,renderer,stageRoot,isMobileDevice,getHeight:h,getDeck:deck,getLane:lane,wind,pilgrim})
   window.done=true
  })
 }

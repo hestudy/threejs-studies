@@ -3,6 +3,8 @@
   "version": "1.0.0",
   "description": "",
   "scripts": {
+    "build": "node scripts/build-dist.mjs",
+    "deploy": "npx --yes wrangler deploy",
     "render": "node render.mjs",
     "start": "python3 -m http.server 8080 --bind 127.0.0.1"
   },
