@@ -1,7 +1,9 @@
-import * as T from './node_modules/three/build/three.module.js'
+import * as T from 'three'
 import {plantTrees,mapleLeaf} from './trees.js'
 import {plantRice} from './rice.js'
 import {createStream,channelDepth} from './water.js'
+import {createPilgrim} from './pilgrim.js'
+import {createStoneRegistry,createRiceInteraction,createWaterEffects} from './interactions.js'
 const scene=new T.Scene(), camera=new T.PerspectiveCamera(30,16/9,.2,160)
 camera.position.set(0,32,46);camera.lookAt(0,0,0)
 const renderer=new T.WebGLRenderer({antialias:true,preserveDrawingBuffer:true})
@@ -80,6 +82,8 @@ let ground=new T.Mesh(land,mat);ground.receiveShadow=true;scene.add(ground)
 // Preserve the farm layout independently of the former water geometry.
 seed=1761180506
 const obstacles=[]
+const colliders={boxes:[],segments:[],circles:[]}
+const stoneRegistry=createStoneRegistry()
 const wood=0x6a3a25,trim=0x472e29,oak=0xa46132
 const stones=[0x777673,0x696969,0x999184,0xada28a]
 for(let i=0;i<500;i++){
@@ -88,10 +92,15 @@ for(let i=0;i<500;i++){
   const y=h(x,z)
   ball(x,y,z,s,s*.8,s*.86,pick(stones))
   if(abs(y)<s*.72)obstacles.push([x,z,.76*sqrt(s*s-(y/.8)**2)])
+  stoneRegistry.add({x,z,rx:s*.96,rz:s*.9,yBase:y-s*.8,yTop:y+s*.8,climbable:s>=.16,repelWeight:1})
  }}
 for(let i=0;i<1500;i++){
  let x=rand(-29,28),z=rand(-34,20)
- if(road(x,z)<.15&&bank(x,z)>.55)ball(x,h(x,z),z,rand(.06,.23),.031,.08,pick([0xbe8951,0xffdc95]))}
+ if(road(x,z)<.15&&bank(x,z)>.55){
+  const sx=rand(.06,.23),y=h(x,z)
+  ball(x,y,z,sx,.031,.08,pick([0xbe8951,0xffdc95]))
+  if(sx>.14)stoneRegistry.add({x,z,rx:sx,rz:.09,yBase:y-.03,yTop:y+.035,climbable:false,repelWeight:.35})
+ }}
 function deck(x){return .97+.44*cos((x+7)*.386)}
 for(let i=0;i<=28;i++){
  let x=-11+i*8/28
@@ -111,12 +120,16 @@ function fence(points){
  for(let [x,z] of points){
  let y=h(x,z)
  box(x,y+.61,z,.16,1.36,.16,wood,0,0,rand(-.08,.08))
- if(last)for(let k of [.44,.94])beam([last[0],last[1]+k,last[2]],[x,y+k,z],.12,oak,.095)
+ if(last){
+  for(let k of [.44,.94])beam([last[0],last[1]+k,last[2]],[x,y+k,z],.12,oak,.095)
+  colliders.segments.push({ax:last[0],az:last[2],bx:x,bz:z,r:.16})
+ }
  last=[x,y,z]}}
 fence(Array.from({length:9},(_,i)=>[10+i*1.62,1.4+.45*sin(i*.62)]))
 fence(Array.from({length:7},(_,i)=>[trail(6+i*1.6)-1.6,6+i*1.6]))
 fence(Array.from({length:5},(_,i)=>[-3.1+i*1.6,-1.2+.6*cos(i*.65)]))
 function house(X,Z,angle,S){
+ colliders.boxes.push({x:X,z:Z,angle,hx:2.48*S,hz:2.92*S})
  let y=h(X,Z),cs=cos(angle),sn=sin(angle)
  function P(x,b,z){return [X+S*(x*cs+z*sn),y+b*S,Z+S*(z*cs-x*sn)]}
  function B(x,b,z,w,t,d,c,rz=0){box(...P(x,b,z),w*S,t*S,d*S,c,angle,0,rz)}
@@ -145,7 +158,11 @@ function house(X,Z,angle,S){
  B(0,1.25,2.87,1.39,2.55,.17,trim)
  for(let i=-2;i<=2;i++)B(i*.23,1.2,2.98,.22,2.32,.09,oak)
  for(let b of [.55,1.93])B(0,b,3.05,1.23,.12,.08,wood)
- for(let i=0;i<3;i++)B(0,.23-i*.1,3.12+i*.3,1.83,.24,.42,pick(stones))
+ for(let i=0;i<3;i++){
+  const sp=P(0,.23-i*.1,3.12+i*.3)
+  B(0,.23-i*.1,3.12+i*.3,1.83,.24,.42,pick(stones))
+  stoneRegistry.add({x:sp[0],z:sp[2],rx:1.02*S,rz:.32*S,angle:-angle,yBase:y-.1,yTop:sp[1]+.14*S,climbable:false,repelWeight:.85})
+ }
  B(1.43,4.97,-1.4,.79,2.5,.82,0xad7053);B(1.43,6.2,-1.4,1,.22,1,trim)
  for(let i=0;i<5;i++)B(1.43,4.53+.34*i,-1.4,.82,.06,.86,0xe1aa80)
 }
@@ -165,6 +182,8 @@ for(let i=0;i<210;i++){
  let x=rand(-40,40),z=rand(-46,-25),s=rand(.6,1.72)
  if(bank(x,z)>=1)pines.push([x,z,s])
 }
+for(const [tx,tz,ts] of trees)colliders.circles.push({x:tx,z:tz,r:.36*ts})
+for(const [px,pz,ps] of pines)colliders.circles.push({x:px,z:pz,r:.16*ps})
 const foliage=mat.clone()
 foliage.customProgramCacheKey=()=>'foliage-wind-v3'
 foliage.onBeforeCompile=shader=>{
@@ -221,6 +240,7 @@ let scarfOrigin=null
 {
  const x=-.25,z=7.65,y=h(x,z)
  scarfOrigin={x,y,z}
+ colliders.circles.push({x,z,r:.38})
  box(x,y+1.3,z,.14,2.8,.14,wood)
  beam([x-1.14,y+2.12,z+.21],[x+1.1,y+2.32,z-.21],.11,wood)
  shape(cone,x,y+1.93,z,.46,1,.37,0x356073)
@@ -243,7 +263,9 @@ let scarfOrigin=null
 for(let i=0;i<18;i++){
  let x=rand(10.9,14.2),z=rand(-.58,.84),s=rand(.18,.42),y=h(x,z)+s*.73
  for(let j=0;j<7;j++)ball(x+cos(.898*j)*s*.55,y,z+sin(.898*j)*s*.55,s*.51,s*.87,s*.51,0xe86b10)
- box(x,y+s*.88,z,.07,.22,.07,wood)}
+ box(x,y+s*.88,z,.07,.22,.07,wood)
+ stoneRegistry.add({x,z,rx:s*1.02,rz:s*1.02,yBase:h(x,z),yTop:y+s*.9,climbable:false,repelWeight:.85})
+ if(s>.27)colliders.circles.push({x,z,r:s*.72})}
 const litter=mapleLeaf()
 for(let i=0;i<550;i++){
  let [a,b,s]=pick(trees),x=a+rand(-3,4)*s,z=b+rand(-3,3)*s,y=h(x,z)+.04
@@ -253,21 +275,41 @@ for(let i=0;i<550;i++){
  let lc=pick([0xffb323,0xf17b12,0xd34913]),ry=r()*6,rx=r()
  if(renderMode||!airborne)shape(litter,x,y,z,.76,.76,.76,lc,rot(airborne?rx:.09,ry,0))}
 const scenery=props.finish()
-const updateWater=createStream({scene,ground,scenery,river,width,h,obstacles,windUniforms,litter})
+const waterEffects=createWaterEffects({scene,getHeight:h,river})
+const updateWater=createStream({
+ scene,ground,scenery,river,width,h,obstacles,windUniforms,litter,
+ stoneRegistry,waterUniforms:waterEffects.uniforms
+})
+let liveWindRef=null
+const riceInteraction=createRiceInteraction({
+ scene,getHeight:h,road,bank,
+ wind:{
+  getStrength:()=>liveWindRef?liveWindRef.getStrength():windUniforms.uWind.value,
+  sampleAt:(x,z)=>liveWindRef?liveWindRef.sampleAt(x,z):null,
+ }
+})
 const straw=mat.clone()
-straw.customProgramCacheKey=()=>'straw-wind-v3'
+straw.customProgramCacheKey=()=>'straw-wind-trample-v4'
 straw.onBeforeCompile=shader=>{
- Object.assign(shader.uniforms,windUniforms)
+ Object.assign(shader.uniforms,windUniforms,riceInteraction.uniforms)
  shader.vertexShader=shader.vertexShader
   .replace('#include <common>',`#include <common>
    attribute float aSway;
+   attribute vec2 aRepel;
    uniform float uTime;
    uniform float uWind;
    uniform vec2 uWindDir;
    uniform vec2 uOffsetA;
    uniform vec2 uOffsetB;
    uniform float uGustEnv;
+   uniform sampler2D uTrampleMap;
+   uniform vec4 uTrampleBounds;
+   uniform vec4 uActorRice;
+   uniform vec4 uActorRiceMotion;
+   uniform vec4 uHandRice;
+   uniform vec4 uRiceShockwave;
    varying float vGust;
+   varying float vTrample;
    float wHash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
    float wNoise(vec2 p){
     vec2 i=floor(p),f=fract(p);
@@ -277,60 +319,153 @@ straw.onBeforeCompile=shader=>{
   .replace('#include <begin_vertex>',`#include <begin_vertex>
    vec2 root=(modelMatrix[3]+instanceMatrix[3]).xz;
    // The gust field is evaluated in world space at the root of each tuft.
-   // Domain-warped 2D drifting gust pockets (non-periodic)
    vec2 q=vec2(wNoise(root*0.095-uOffsetB),wNoise(root*0.095-uOffsetB+vec2(5.2,1.3)));
    float pocket=wNoise(root*0.068-uOffsetA+(q-0.5)*1.75);
    float eddy=wNoise(root*0.185-uOffsetB*1.35+vec2(2.7,8.4));
    float gustRaw=smoothstep(0.26,0.88,pocket*0.72+eddy*0.28);
    float gust=gustRaw*gustRaw*uGustEnv;
-   // Smooth per-clump irregular flutter & slight stiffness variation (continuous across grain heads)
    float clumpSeed=wNoise(root*1.65)*6.2831;
    float stiff=0.78+0.44*wNoise(root*1.35+vec2(17.3,9.1));
    float trem=sin(uTime*2.37+clumpSeed)*0.5+sin(uTime*4.13+clumpSeed*1.618)*0.32+sin(uTime*6.91+clumpSeed*2.41)*0.18;
    float bend=uWind*stiff*(0.055*uGustEnv+0.64*gust+0.075*(0.45+gust)*trem);
-   // Local eddy cross-deflection so rice parts and swirls organically
    vec2 perp=vec2(-uWindDir.y,uWindDir.x);
    float swirl=(eddy-0.5)*0.42+sin(uTime*1.79+clumpSeed*1.3)*0.12;
    float lateral=uWind*stiff*(0.18+0.55*gust)*swirl;
-   // Convert the deflection back to the instance's local axes. Saturate
-   // strong winds smoothly so the stems bend instead of stretching.
    vec2 push=uWindDir*bend+perp*lateral;
-   push*=inversesqrt(1.0+dot(push,push)*1.25);
+
+   // Persistent 2D viscoelastic lodging (B) & underdamped cantilever whip-back recoil (A)
+   vec2 tramUv=clamp((root-uTrampleBounds.xy)/uTrampleBounds.zw,0.0,1.0);
+   vec4 tramSample=texture2D(uTrampleMap,tramUv);
+   vec2 tramDir=tramSample.rg*2.0-1.0;
+   float tramAmt=tramSample.b;
+   float tramOsc=(tramSample.a-0.50196)*2.0;
+
+   // Live analytical body V-furrow parting, free-hand panicle skimming ("拂穗") & landing shockwave
+   vec2 livePush=vec2(0.0);
+   float liveFlatten=0.0;
+   float panicleTip=smoothstep(0.32,0.95,clamp(aSway,0.0,1.2));
+   if(uActorRice.w>0.001){
+    vec2 toRoot=root-uActorRice.xy;
+    float dAct=length(toRoot);
+    float rad=max(0.1,uActorRice.z);
+    if(dAct<rad*1.45){
+     float prox=1.0-smoothstep(0.0,rad,dAct);
+     float halo=1.0-smoothstep(rad*0.42,rad*1.45,dAct);
+     vec2 outDir=dAct>0.02?toRoot/dAct:uActorRiceMotion.xy;
+     vec2 movePerp=vec2(-uActorRiceMotion.y,uActorRiceMotion.x);
+     float sideSign= dot(toRoot,movePerp)>=0.0?1.0:-1.0;
+     // Bilateral parting: central foot core bends forward, lateral shoulders part into V-furrow
+     float centerCore=1.0-smoothstep(0.0,0.26,dAct);
+     vec2 vFurrow=normalize(movePerp*sideSign*0.68+uActorRiceMotion.xy*0.32+outDir*0.35+vec2(1e-5,0.0));
+     vec2 wakeDir=uActorRiceMotion.z>0.5
+      ?outDir
+      :normalize(mix(vFurrow,uActorRiceMotion.xy*0.78+outDir*0.22,centerCore*0.72)+vec2(1e-5,0.0));
+     float brushOsc=sin(uTime*15.5+clumpSeed*2.3)*0.17*uActorRiceMotion.w*halo;
+     vec2 brushPerp=vec2(-wakeDir.y,wakeDir.x);
+     float pushMag=prox*uActorRice.w*mix(1.26,1.54,uActorRiceMotion.z);
+     livePush+=wakeDir*pushMag+brushPerp*brushOsc;
+     liveFlatten=max(liveFlatten,prox*uActorRice.w);
+    }
+   }
+   // Right-hand panicle brushing ("拂穗") delicately deflects upper grain panicles
+   if(uHandRice.w>0.001){
+    vec2 toHand=root-uHandRice.xy;
+    float dHand=length(toHand);
+    if(dHand<uHandRice.z*1.35){
+     float hProx=(1.0-smoothstep(0.0,uHandRice.z*1.35,dHand))*panicleTip;
+     vec2 hDir=dHand>0.02?toHand/dHand:vec2(1.0,0.0);
+     float hTrem=sin(uTime*18.5+clumpSeed*3.1)*0.14*uHandRice.w;
+     livePush+=hDir*(hProx*uHandRice.w*0.58)+vec2(-hDir.y,hDir.x)*(hProx*hTrem);
+    }
+   }
+   if(uRiceShockwave.w>0.001){
+    vec2 toWave=root-uRiceShockwave.xy;
+    float dWave=length(toWave);
+    float ring=1.0-smoothstep(0.0,0.42,abs(dWave-uRiceShockwave.z));
+    if(ring>0.001){
+     vec2 wDir=dWave>0.02?toWave/dWave:vec2(0.0,1.0);
+     livePush+=wDir*(ring*uRiceShockwave.w*1.38);
+     liveFlatten=max(liveFlatten,ring*uRiceShockwave.w*0.86);
+    }
+   }
+
+   float totalFlat=clamp(max(tramAmt,liveFlatten),0.0,1.0);
+   push*=(1.0-0.62*totalFlat);
+   float tramLen=length(tramDir);
+   if(tramLen>0.01&&(tramAmt>0.003||abs(tramOsc)>0.008)){
+    vec2 unitTram=tramDir/tramLen;
+    // Combine slow basal creep lodging + fast underdamped cantilever whip-back recoil!
+    // Panicle-heavy upper stem amplifies the elastic recoil oscillation relative to stiffer basal internodes.
+    float recoilAmp=tramOsc*(0.42+0.68*panicleTip)*stiff;
+    push+=unitTram*(tramAmt*1.58+recoilAmp*0.92);
+   }
+   push+=livePush;
+
+   // Stone anti-clipping: subtle outward lean away from adjacent rocks & block inward wind/trample clip
+   push+=aRepel*0.72;
+   float repelLen=length(aRepel);
+   if(repelLen>0.001){
+    vec2 awayStone=aRepel/repelLen;
+    float intoStone=min(0.0,dot(push,awayStone));
+    push-=awayStone*intoStone*clamp(repelLen*2.5,0.0,0.97);
+   }
+
+   float satCoeff=mix(1.25,0.56,totalFlat);
+   push*=inversesqrt(1.0+dot(push,push)*satCoeff);
    vec2 right=normalize(instanceMatrix[0].xz);
-   transformed.xz+=aSway*vec2(dot(push,right),dot(push,vec2(-right.y,right.x)));
-   transformed.y-=aSway*(1.0-sqrt(max(.1,1.0-dot(push,push))));
-   vGust=gust*uWind*clamp(aSway,0.0,1.0);`)
+   // Basal-hinge cantilever curvature when lodged vs quadratic elastic beam curvature in breeze,
+   // plus P-Delta tip-heavy panicle droop amplification under large deflection angles
+   float swayNorm=clamp(aSway,0.0,1.15);
+   float beamShape=mix(swayNorm,pow(max(swayNorm,0.0001),0.74),totalFlat*0.65);
+   float pushSq=min(0.95,dot(push,push)*0.86);
+   float pDeltaDroop=1.0+0.16*panicleTip*pushSq;
+   transformed.xz+=beamShape*vec2(dot(push,right),dot(push,vec2(-right.y,right.x)));
+   transformed.y-=beamShape*(1.0-sqrt(max(0.05,1.0-pushSq)))*pDeltaDroop;
+   vGust=gust*uWind*clamp(aSway,0.0,1.0)*(1.0-0.5*totalFlat);
+   vTrample=totalFlat*clamp(aSway,0.0,1.0);`)
  shader.fragmentShader=shader.fragmentShader
-  .replace('#include <common>','#include <common>\nvarying float vGust;')
+  .replace('#include <common>','#include <common>\nvarying float vGust;\nvarying float vTrample;')
   .replace('#include <color_fragment>',`#include <color_fragment>
-   diffuseColor.rgb*=(1.0+0.16*clamp(vGust,0.0,1.5));
+   diffuseColor.rgb*=(1.0+0.16*clamp(vGust,0.0,1.5))*(1.0-0.11*vTrample);
    diffuseColor.rgb+=vec3(0.06,0.045,0.008)*clamp(vGust,0.0,1.3);`)
   .replace('#include <normal_fragment_begin>',T.ShaderChunk.normal_fragment_begin.replace('normal *= faceDirection;', ''))
 }
-const updateRice=plantRice({scene,straw,trees,h,road,bank,lane,rand})
+const updateRice=plantRice({scene,straw,trees,h,road,bank,lane,rand,stoneRegistry})
 scene.onBeforeRender=(_renderer,_scene,view)=>{updateRice(view);updateWater()}
-renderer.shadowMap.autoUpdate=false
+renderer.shadowMap.autoUpdate=!renderMode
 renderer.shadowMap.needsUpdate=true
 if(renderMode){
- if(params.get('view')==='closeup'){
+ const view=params.get('view')||'birdseye'
+ const pilgrim=createPilgrim({
+  scene,renderer,getHeight:h,getDeck:deck,getLane:lane,river,width,colliders,
+  stoneRegistry,riceInteraction,waterEffects
+ })
+ pilgrim.stageForRender(view)
+ if(view==='closeup'){
   const x=-14.62,z=4.85
   camera.position.set(x,h(x,z)+1.2,z)
   camera.fov=58
   camera.lookAt(-10.13,2.69,.37)
   camera.updateProjectionMatrix()
  }
- if(params.get('view')==='water'){
+ if(view==='water'){
   camera.position.set(-7.22,2.35,9.18)
   camera.fov=50
   camera.lookAt(-6.32,.08,5.77)
   camera.updateProjectionMatrix()
  }
+ renderer.shadowMap.needsUpdate=true
  renderer.render(scene,camera);window.done=true
 }else{
  Promise.all([import('./controls.js'),import('./wind.js')]).then(([{attachControls},{createScarfMesh,createWindSystem}])=>{
   const scarf=createScarfMesh(scene,scarfOrigin.x,scarfOrigin.y,scarfOrigin.z,mat)
   const wind=createWindSystem({scene,getHeight:h,windUniforms,scarf})
-  attachControls({scene,camera,renderer,getHeight:h,getDeck:deck,getLane:lane,wind})
+  liveWindRef=wind
+  const pilgrim=createPilgrim({
+   scene,renderer,getHeight:h,getDeck:deck,getLane:lane,river,width,colliders,wind,
+   stoneRegistry,riceInteraction,waterEffects
+  })
+  attachControls({scene,camera,renderer,getHeight:h,getDeck:deck,getLane:lane,wind,pilgrim})
   window.done=true
  })
 }

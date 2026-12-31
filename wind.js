@@ -525,6 +525,18 @@ export function createWindSystem({ scene, getHeight, windUniforms, scarf }) {
     getRibbons() {
       return ribbonsEnabled;
     },
+    sampleAt(x, z) {
+      const { gust, eddy } = sampleField(x, z);
+      return {
+        strength: currentWind,
+        targetStrength: targetWind,
+        dirX,
+        dirZ,
+        gust,
+        eddy,
+        gustEnv,
+      };
+    },
     update(dt) {
       elapsed += dt;
       currentWind += (targetWind - currentWind) * Math.min(1, dt * 4.0);

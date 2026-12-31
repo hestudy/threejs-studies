@@ -1,0 +1,1347 @@
+import * as T from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { riggedCharacter } from './cloud-lantern-pilgrim-3d/rig.js';
+import { palette, canvas as makeCanvas, texture as makeTexture } from './cloud-lantern-pilgrim-3d/materials.js';
+import { WindSimulation } from './cloud-lantern-pilgrim-3d/physics.js';
+import { durations } from './cloud-lantern-pilgrim-3d/motions.js';
+
+export const PILGRIM_SCALE = 0.00175;
+export const PILGRIM_SPAWN = Object.freeze({
+  x: 5.55,
+  z: 12.2,
+  yaw: -2.86, // Standing center of the dirt trail facing NNW toward scarecrow, bridge & farmhouse
+});
+
+const CHAR_RADIUS = 0.28;
+const MAX_ROCK_STEP_UP = 0.32;
+const DEEP_WATER_CROUCH_LIMIT = 0.36;
+const WALK_SPEED = 2.38;
+const RUN_SPEED = 5.15;
+const STREAM_SPEED = 0.56;
+const JUMP_RELEASE = 0.223;
+const JUMP_TOUCH = 0.737;
+
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const sat = (x) => Math.max(0, Math.min(1, x));
+const smooth01 = (x) => {
+  const t = sat(x);
+  return t * t * (3 - 2 * t);
+};
+
+function shortestAngleDelta(from, to) {
+  let d = ((to - from + Math.PI) % (Math.PI * 2)) - Math.PI;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
+const MASS_PROFILES = {
+  light: { stiff: 15.5, damp: 3.25, gain: 1.26, gravityGain: 0.82, waveGain: 1.24, crossGain: 1.22, speedMul: 1.26 },
+  medium: { stiff: 10.4, damp: 2.95, gain: 1.0, gravityGain: 1.0, waveGain: 1.0, crossGain: 1.0, speedMul: 1.0 },
+  heavy: { stiff: 6.6, damp: 2.45, gain: 0.86, gravityGain: 1.18, waveGain: 0.88, crossGain: 0.86, speedMul: 0.84 },
+};
+const MASS_KEYS = Object.keys(MASS_PROFILES);
+
+function stepSpring(st, target, stiff, damp, dt) {
+  const acc = (target - st.x) * stiff - st.v * damp;
+  st.v += acc * dt;
+  st.x += st.v * dt;
+}
+
+// Couples the Autumn Crossing world wind field + Galilean relative fluid drag (U_stream - V_actor) +
+// character heading/turn inertia into the Pilgrim's local (+Z forward, +X left) cloth solver.
+class FieldCoupledWind extends WindSimulation {
+  constructor() {
+    super('breeze');
+    this.externalSample = null;
+    this.charYaw = PILGRIM_SPAWN.yaw;
+    this.yawRate = 0;
+    this.submergeRatio = 0;
+    this.fluidRelLocalX = 0;
+    this.fluidRelLocalZ = 0;
+    this.lastWorldGust = 0;
+  }
+
+  setContext({ sample, charYaw, yawRate, submergeRatio = 0, fluidRelLocalX = 0, fluidRelLocalZ = 0 }) {
+    this.externalSample = sample || null;
+    this.charYaw = charYaw;
+    this.yawRate = yawRate || 0;
+    this.submergeRatio = submergeRatio;
+    this.fluidRelLocalX = fluidRelLocalX;
+    this.fluidRelLocalZ = fluidRelLocalZ;
+  }
+
+  step(dt) {
+    if (!(dt > 0 && Number.isFinite(dt))) return;
+    if (!this.externalSample) {
+      super.step(dt);
+      return;
+    }
+
+    const s = this.externalSample;
+    const sub = Math.max(1, Math.ceil(dt * 180));
+    const h = dt / sub;
+
+    const gustRise = Math.max(0, s.gust - this.lastWorldGust);
+    this.lastWorldGust = lerp(this.lastWorldGust, s.gust, Math.min(1, dt * 4.5));
+    if (gustRise > 0.14 && s.strength > 0.05) {
+      this.gustVel += gustRise * s.strength * 2.2;
+      this.gustEnergy = Math.min(1.5, this.gustEnergy + gustRise * s.strength * 0.25);
+    }
+
+    const effMag = s.strength * (0.32 * s.gustEnv + 1.04 * s.gust);
+    const wx = s.dirX * effMag;
+    const wz = s.dirZ * effMag;
+
+    const cosY = Math.cos(this.charYaw);
+    const sinY = Math.sin(this.charYaw);
+    const localAirX = wx * cosY - wz * sinY;
+    const localAirZ = wx * sinY + wz * cosY;
+
+    // Galilean relative water drag (U_stream - V_actor) projected into character local frame
+    const waterPullX = this.fluidRelLocalX * this.submergeRatio * 0.78;
+    const waterPullZ = this.fluidRelLocalZ * this.submergeRatio * 0.78;
+
+    const headwind = Math.max(0, -(localAirZ + waterPullZ));
+    const ambientTurbulence = effMag * 0.24 + this.submergeRatio * 0.18;
+    const baseWind = headwind * 0.92 + ambientTurbulence;
+    const turnCross = clamp(-this.yawRate * 0.13, -0.75, 0.75);
+    const waterDampMul = 1 + this.submergeRatio * 1.05;
+
+    for (let i = 0; i < sub; i++) {
+      this.time += h;
+      const t = this.time;
+
+      const gAcc = -5.8 * this.gustEnergy - 3.1 * this.gustVel;
+      this.gustVel += gAcc * h;
+      this.gustEnergy = Math.max(0, this.gustEnergy + this.gustVel * h);
+
+      const ripple = 0.5 * Math.sin(t * 1.67 + 0.2) + 0.32 * Math.sin(t * 2.83 + 1.1) + 0.18 * Math.cos(t * 4.15 - 0.7);
+      const targetWind = Math.max(
+        0,
+        baseWind + (s.strength > 0.02 ? 0.08 * s.strength * ripple : 0) + this.gustEnergy * 0.75
+      );
+      const swirl = (s.eddy - 0.5) * 0.28 * effMag + 0.1 * effMag * Math.sin(t * 1.37 + 0.4);
+      const targetCross = clamp(localAirX * 1.08 + waterPullX + swirl + turnCross, -1.55, 1.55);
+
+      this.dirAngle = Math.atan2(localAirX + waterPullX, Math.max(0.15, -(localAirZ + waterPullZ) + 0.35)) * 0.55;
+      this.windLevel = lerp(this.windLevel, targetWind, Math.min(1, h * 6.0));
+      this.crossLevel = lerp(this.crossLevel, targetCross, Math.min(1, h * 5.2));
+
+      this.hoverY = Math.sin(t * 1.41);
+      this.hoverVel = 1.41 * Math.cos(t * 1.41);
+      this.hoverAcc = -1.41 * 1.41 * this.hoverY;
+
+      const gravityBias = lerp(0.95, -0.22, sat(effMag / 1.65));
+      const waveBase = lerp(0.32, 1.18, sat(effMag / 1.55));
+      const speedScale = lerp(0.68, 1.48, sat(effMag / 1.55)) * (1 - 0.3 * this.submergeRatio);
+
+      for (const key of MASS_KEYS) {
+        const prof = MASS_PROFILES[key];
+        const layer = this.layers[key];
+        const damp = prof.damp * waterDampMul;
+        const wTarget = targetWind * prof.gain;
+        const gTarget = clamp(
+          (gravityBias + 0.2 * (1 - sat(targetWind)) - 0.48 * Math.max(0, targetWind - 0.35)) * prof.gravityGain,
+          -0.48,
+          1.15
+        );
+        const waveTarget = (waveBase * 0.42 + sat(targetWind * 0.82) * 1.05 + this.gustEnergy * 0.72) * prof.waveGain;
+
+        stepSpring(layer.drift, wTarget, prof.stiff, damp, h);
+        stepSpring(layer.gravity, gTarget, prof.stiff * 0.72, damp * 1.12, h);
+        stepSpring(layer.cross, targetCross * prof.crossGain, prof.stiff * 0.85, damp * 0.96, h);
+        stepSpring(layer.waveAmp, waveTarget, prof.stiff * 0.9, damp, h);
+        layer.phase += h * (1.1 + 1.5 * sat(this.windLevel * 0.75) + 0.82 * this.gustEnergy) * speedScale * prof.speedMul;
+      }
+      this.wavePhase = this.layers.medium.phase;
+    }
+  }
+}
+
+function buildContactShadowTexture() {
+  const ctx = makeCanvas(256);
+  const grad = ctx.createRadialGradient(128, 128, 0, 128, 128, 128);
+  grad.addColorStop(0, 'rgba(64, 38, 28, 0.62)');
+  grad.addColorStop(0.42, 'rgba(76, 45, 32, 0.34)');
+  grad.addColorStop(1, 'rgba(84, 50, 36, 0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 256, 256);
+  return makeTexture(ctx);
+}
+
+function recomputeIndexedNormals(geo) {
+  const index = geo.index;
+  if (!index) {
+    geo.computeVertexNormals();
+    return;
+  }
+  const pos = geo.attributes.position;
+  const norm = geo.attributes.normal;
+  const p = pos.array;
+  const n = norm.array;
+  const idx = index.array;
+  n.fill(0);
+  for (let i = 0; i < idx.length; i += 3) {
+    const a = 3 * idx[i];
+    const b = 3 * idx[i + 1];
+    const c = 3 * idx[i + 2];
+    const ux = p[b] - p[a];
+    const uy = p[b + 1] - p[a + 1];
+    const uz = p[b + 2] - p[a + 2];
+    const vx = p[c] - p[a];
+    const vy = p[c + 1] - p[a + 1];
+    const vz = p[c + 2] - p[a + 2];
+    const nx = uy * vz - uz * vy;
+    const ny = uz * vx - ux * vz;
+    const nz = ux * vy - uy * vx;
+    n[a] += nx;
+    n[a + 1] += ny;
+    n[a + 2] += nz;
+    n[b] += nx;
+    n[b + 1] += ny;
+    n[b + 2] += nz;
+    n[c] += nx;
+    n[c + 1] += ny;
+    n[c + 2] += nz;
+  }
+  for (let i = 0; i < n.length; i += 3) {
+    const inv = 1 / (Math.hypot(n[i], n[i + 1], n[i + 2]) || 1);
+    n[i] *= inv;
+    n[i + 1] *= inv;
+    n[i + 2] *= inv;
+  }
+  norm.needsUpdate = true;
+}
+
+export function createPilgrim({
+  scene,
+  renderer,
+  getHeight,
+  getDeck,
+  getLane,
+  river,
+  width,
+  colliders = { boxes: [], segments: [], circles: [] },
+  wind = null,
+  stoneRegistry = null,
+  riceInteraction = null,
+  waterEffects = null,
+}) {
+  const pmrem = new T.PMREMGenerator(renderer);
+  const room = new RoomEnvironment();
+  const envRT = pmrem.fromScene(room, 0.03);
+  room.dispose();
+  pmrem.dispose();
+
+  const m = palette();
+  m.sun.value = 0.62;
+
+  const wetUniforms = {
+    uWetHeight: { value: 0 },
+    uWetness: { value: 0 },
+    uActorGroundY: { value: 0 },
+  };
+  const wettableKeys = new Set([
+    'boot',
+    'strap',
+    'sole',
+    'obsidian',
+    'linen',
+    'tunic',
+    'fold',
+    'sash',
+    'indigo',
+    'mantle',
+  ]);
+
+  const metallicKeys = new Set(['gold', 'edge', 'brass', 'bronze', 'thread', 'crystal']);
+  for (const [key, mat] of Object.entries(m)) {
+    if (!mat || !mat.isMaterial || mat.isMeshBasicMaterial) continue;
+    mat.envMap = envRT.texture;
+    mat.envMapIntensity = metallicKeys.has(key) ? 1.15 : 0.26;
+
+    if (wettableKeys.has(key)) {
+      const prevCompile = mat.onBeforeCompile;
+      const prevKey = mat.customProgramCacheKey;
+      mat.customProgramCacheKey = () => (prevKey ? prevKey.call(mat) : key) + '+wetline';
+      mat.onBeforeCompile = (shader, rdr) => {
+        if (prevCompile) prevCompile.call(mat, shader, rdr);
+        shader.uniforms.uWetHeight = wetUniforms.uWetHeight;
+        shader.uniforms.uWetness = wetUniforms.uWetness;
+        shader.uniforms.uActorGroundY = wetUniforms.uActorGroundY;
+        shader.vertexShader =
+          'uniform float uActorGroundY;\nvarying float vWetH;\n' +
+          shader.vertexShader.replace(
+            '#include <project_vertex>',
+            `#include <project_vertex>\nvWetH = (modelMatrix * vec4(transformed, 1.0)).y - uActorGroundY;`
+          );
+        shader.fragmentShader =
+          'uniform float uWetHeight;\nuniform float uWetness;\nvarying float vWetH;\n' +
+          shader.fragmentShader.replace(
+            '#include <opaque_fragment>',
+            `if (uWetness > 0.004) {
+              float wetBand = (1.0 - smoothstep(uWetHeight - 0.045, uWetHeight + 0.032, vWetH)) * uWetness;
+              outgoingLight *= mix(vec3(1.0), vec3(0.53, 0.58, 0.65), wetBand * 0.88);
+            }
+            #include <opaque_fragment>`
+          );
+      };
+    }
+    mat.needsUpdate = true;
+  }
+
+  const coupledWind = new FieldCoupledWind();
+  const rig = riggedCharacter(m, 'stand', coupledWind);
+
+  let lanternLight = null;
+  const buoyantClothMeshes = [];
+  rig.root.traverse((o) => {
+    if (o.isPointLight) {
+      o.color.setHex(0xffb94e);
+      o.intensity = 1.65;
+      o.distance = 6.2;
+      o.decay = 2;
+      lanternLight = o;
+    }
+    if (o.isMesh && (o.userData.fabric === 'cape' || o.userData.fabric === 'skirt')) {
+      const parentName = o.parent?.name || '';
+      const isLowerLayer =
+        o.material === m.lining ||
+        o.material === m.edge ||
+        parentName.includes('organza') ||
+        parentName.includes('Lower');
+      buoyantClothMeshes.push({
+        mesh: o,
+        fabric: o.userData.fabric,
+        isLowerLayer,
+      });
+    }
+  });
+
+  const actor = new T.Group();
+  actor.name = 'Cloud-Lantern Pilgrim';
+  actor.scale.setScalar(PILGRIM_SCALE);
+  actor.add(rig.root);
+
+  const contactTex = buildContactShadowTexture();
+  const footShadows = ['L', 'R'].map(() => {
+    const mat = new T.MeshBasicMaterial({
+      map: contactTex,
+      transparent: true,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    });
+    const plane = new T.Mesh(new T.PlaneGeometry(1, 1), mat);
+    plane.rotation.x = -Math.PI / 2;
+    plane.position.y = 1.2;
+    plane.renderOrder = 2;
+    actor.add(plane);
+    return plane;
+  });
+
+  scene.add(actor);
+
+  const streamFlowAt = (z) => {
+    const slope = (river(z + 0.1) - river(z - 0.1)) / 0.2;
+    const inv = 1 / Math.hypot(slope, 1);
+    return { tx: slope * inv, tz: inv };
+  };
+
+  const isInStreamChannel = (x, z) => Math.abs(x - river(z)) <= width(z) + 0.22;
+
+  const deckSurfaceAt = (x) => getDeck(x) + 0.08;
+
+  const evalBridgeBlend = (x) => {
+    const enterWest = smooth01((x - -11.48) / 0.42);
+    const enterEast = smooth01((-2.52 - x) / 0.42);
+    return enterWest * enterEast;
+  };
+
+  const supportSurfaceAt = (x, z, isOnBridge, maxAllowedRockTop = Infinity) => {
+    const terrain = getHeight(x, z);
+    if (isOnBridge) {
+      const blend = evalBridgeBlend(x);
+      if (blend <= 0) return { y: terrain, rock: null };
+      return { y: Math.max(terrain, lerp(terrain, deckSurfaceAt(x), blend)), rock: null };
+    }
+    if (stoneRegistry) {
+      const rk = stoneRegistry.rockHeightAt(x, z, terrain, maxAllowedRockTop, getHeight);
+      if (rk.rock && rk.y > terrain) {
+        return { y: rk.y, rock: rk.rock };
+      }
+    }
+    return { y: terrain, rock: null };
+  };
+
+  const waterDepthForSupportY = (x, z, supportY, isOnBridge) => {
+    if (isOnBridge || !isInStreamChannel(x, z)) return 0;
+    return Math.max(0, -supportY);
+  };
+
+  const initSupport = supportSurfaceAt(PILGRIM_SPAWN.x, PILGRIM_SPAWN.z, false);
+  const state = {
+    x: PILGRIM_SPAWN.x,
+    z: PILGRIM_SPAWN.z,
+    groundY: initSupport.y,
+    standingRock: initSupport.rock,
+    yaw: PILGRIM_SPAWN.yaw,
+    yawRate: 0,
+    vx: 0,
+    vz: 0,
+    speed: 0,
+    onBridge: false,
+    crouched: false,
+    wadeDepth: 0,
+    wetHeight: 0,
+    wetness: 0,
+    waterlogSaturation: 0,
+    lanternLift: 0,
+    wadeGaitRatio: 0,
+    riceGaitRatio: 0,
+    hydroDragEffort: 0,
+    hydroCrossEffort: 0,
+    smoothedBuoyY: -100,
+    isAirborne: false,
+    wasAirborne: false,
+    justLanded: false,
+    jumpStartGroundY: 0,
+    jumpDirX: 0,
+    jumpDirZ: 0,
+    jumpTakeoffSpeed: 0,
+    jumpLift: 0,
+    footDownL: true,
+    footDownR: true,
+    // Live tracked limb world kinematics
+    footLX: PILGRIM_SPAWN.x,
+    footLY: initSupport.y,
+    footLZ: PILGRIM_SPAWN.z,
+    footLVx: 0,
+    footLVz: 0,
+    footRX: PILGRIM_SPAWN.x,
+    footRY: initSupport.y,
+    footRZ: PILGRIM_SPAWN.z,
+    footRVx: 0,
+    footRVz: 0,
+    handRX: PILGRIM_SPAWN.x,
+    handRY: initSupport.y + 0.98,
+    handRZ: PILGRIM_SPAWN.z,
+    staffWaterX: PILGRIM_SPAWN.x,
+    staffWaterZ: PILGRIM_SPAWN.z,
+    staffSubDepth: 0,
+  };
+
+  // ==========================================================================
+  // Environmental Human Gait Kinematics Modulator
+  // Injected directly between Locomotion.step(dt) and 2-bone IK + cloth physics
+  // so every kinematic adaptation drives true leg/arm IK, skirt knee-kicks,
+  // sleeve cuff bloom, and pendulum inertia!
+  // ==========================================================================
+  const rawMotionStep = rig.motion.step.bind(rig.motion);
+  let kinClock = 0;
+
+  rig.motion.step = (dt) => {
+    const p = rawMotionStep(dt);
+    kinClock += Math.max(0, dt);
+
+    const wade = state.wadeGaitRatio;
+    const rice = state.riceGaitRatio;
+    const lantern = state.lanternLift;
+    const isGait = rig.motion.action === 'walk' || rig.motion.action === 'run';
+    const movingFactor = sat(state.speed / 1.6);
+
+    // 1. Protective 2-Bone IK Left-Arm Lantern Carry in Deep Water:
+    //    Raises wrist target (+Y), opens elbow slightly outboard so hanging crystal lantern
+    //    clears both the water surface and the bishop sleeve cleanly.
+    if (lantern > 0.002) {
+      p.raise += 156 * lantern;
+      p.reach += 28 * lantern;
+      p.forward -= 14 * lantern;
+      p.elbowOut += 0.16 * lantern;
+      p.out += 0.15 * lantern;
+      p.staff -= 0.07 * lantern;
+      p.liftL += 7.5 * lantern;
+    }
+
+    // 2. Wading Biomechanics (Hip/Knee High-Step, Stride Shortening, Stance Widening,
+    //    Buoyant Bounce Unloading, Anterior Drag Lean & Balance Right-Arm Abduction)
+    if (wade > 0.004 && !state.isAirborne) {
+      if (isGait) {
+        // Shorten sagittal stride length (0.68x at hip depth) to keep COM stable over support foot
+        const strideScale = lerp(1.0, 0.68, wade);
+        p.zL *= strideScale;
+        p.zR *= strideScale;
+
+        // High-stepping march: exaggerated hip & knee flexion during swing phase to lift
+        // lower leg upward out of dense water column and reduce frontal fluid drag!
+        const swingMaskL = smooth01(p.hL / 22);
+        const swingMaskR = smooth01(p.hR / 22);
+        const extraClearance = wade * (82 + 46 * movingFactor);
+        p.hL = p.hL * (1 + 0.55 * wade) + swingMaskL * extraClearance;
+        p.hR = p.hR * (1 + 0.55 * wade) + swingMaskR * extraClearance;
+
+        // Flatter swing dorsiflexion (reduces broad-instep paddle drag & prepares flat cobble contact)
+        p.footL = lerp(p.footL, p.footL * 0.48, swingMaskL * wade * 0.85);
+        p.footR = lerp(p.footR, p.footR * 0.48, swingMaskR * wade * 0.85);
+
+        // Buoyant unloading suppresses aerial running vault bounce
+        p.y = lerp(p.y, 545 - 8 * wade, wade * 0.58);
+      }
+
+      // Wider base of support & toe-out splay on slippery submerged streambed
+      p.width += 14 * wade;
+      p.splayL += 0.055 * wade;
+      p.splayR += 0.055 * wade;
+      p.trackL += 0.045 * wade;
+      p.trackR += 0.045 * wade;
+
+      // Anterior trunk & lumbar lean to project COM weight against head-on hydrodynamic drag,
+      // plus subtle lateral cross-current bracing tilt when traversing across a fast stream!
+      const dragLean = wade * (0.04 + 0.14 * state.hydroDragEffort);
+      const crossBrace = wade * 0.085 * state.hydroCrossEffort;
+      p.lean += dragLean;
+      p.lumbar += dragLean * 0.62;
+      p.pelvisPitch += dragLean * 0.28;
+      p.tilt += crossBrace;
+      p.bank -= crossBrace * 0.55;
+
+      // Free right arm abducts wider & higher above waterline for rotational balance
+      p.spread += 0.36 * wade;
+      p.bend += 0.26 * wade;
+      p.arm = lerp(p.arm, 0.12, wade * 0.38);
+      p.liftR += 4.5 * wade;
+    }
+
+    // 3. Waist-High Rice Canopy Kinematics ("高抬防绊 + 右手拂穗"):
+    //    Higher swing toe-clearance against tangled culms, slightly shorter probing stride,
+    //    subtle gaze-gait look-ahead, and raised right palm skimming golden panicle heads!
+    if (rice > 0.004 && !state.isAirborne && !state.crouched) {
+      if (isGait) {
+        const riceStride = lerp(1.0, rig.motion.action === 'run' ? 0.93 : 0.87, rice);
+        p.zL *= riceStride;
+        p.zR *= riceStride;
+
+        const swingL = smooth01(p.hL / 20);
+        const swingR = smooth01(p.hR / 20);
+        p.hL = p.hL * (1 + 0.24 * rice) + swingL * 34 * rice;
+        p.hR = p.hR * (1 + 0.24 * rice) + swingR * 34 * rice;
+        p.footL = lerp(p.footL, p.footL * 0.68, swingL * rice * 0.6);
+        p.footR = lerp(p.footR, p.footR * 0.68, swingR * rice * 0.6);
+      }
+
+      // Gaze-gait coupling: slight downward-forward visual scan of obscured ground
+      p.nod += 0.055 * rice * movingFactor;
+
+      // Right-hand panicle brushing ("拂穗"): lift & open right palm to waist/panicle level
+      const skimWave = Math.sin(kinClock * 2.9) * 0.06;
+      const brush = rice * (0.45 + 0.55 * movingFactor);
+      p.spread += (0.29 + skimWave) * brush;
+      p.bend += 0.34 * brush;
+      p.arm -= 0.21 * brush;
+      p.wrist += (0.14 + skimWave * 0.8) * brush;
+      p.pronate += 0.24 * brush;
+      p.fingers = Math.max(0.03, p.fingers - 0.09 * brush);
+    }
+
+    return p;
+  };
+
+  const syncBridgeMembership = (x, z) => {
+    const inSpan = x >= -11.48 && x <= -2.52;
+    if (!inSpan) {
+      state.onBridge = false;
+      return;
+    }
+    const laneDist = Math.abs(z - getLane(x));
+    if (state.onBridge) {
+      if (laneDist > 1.25) state.onBridge = false;
+      return;
+    }
+    const atBridgeHead = x < -10.65 || x > -3.35;
+    if (atBridgeHead && laneDist < 0.88) {
+      state.onBridge = true;
+    } else if (
+      state.isAirborne &&
+      laneDist < 0.78 &&
+      state.groundY + state.jumpLift >= deckSurfaceAt(x) - 0.28
+    ) {
+      state.onBridge = true;
+    }
+  };
+
+  const projectOutOfColliders = (pos, currentFootY) => {
+    for (let iter = 0; iter < 3; iter++) {
+      pos.x = clamp(pos.x, -33.0, 33.0);
+      pos.z = clamp(pos.z, -33.0, 20.5);
+
+      if (pos.x > -11.02 && pos.x < -2.98) {
+        const laneZ = getLane(pos.x);
+        const dz = pos.z - laneZ;
+        if (state.onBridge) {
+          const maxOffset = 0.66;
+          if (Math.abs(dz) > maxOffset) {
+            pos.z = laneZ + Math.sign(dz || 1) * maxOffset;
+          }
+        } else {
+          const minClear = 1.18;
+          if (Math.abs(dz) < minClear) {
+            pos.z = laneZ + (dz >= 0 ? minClear : -minClear);
+          }
+        }
+      }
+
+      for (const box of colliders.boxes) {
+        const cs = Math.cos(box.angle);
+        const sn = Math.sin(box.angle);
+        const dx = pos.x - box.x;
+        const dz = pos.z - box.z;
+        let lx = dx * cs - dz * sn;
+        let lz = dx * sn + dz * cs;
+        const ex = box.hx + CHAR_RADIUS;
+        const ez = box.hz + CHAR_RADIUS;
+        if (Math.abs(lx) < ex && Math.abs(lz) < ez) {
+          const px = ex - Math.abs(lx);
+          const pz = ez - Math.abs(lz);
+          if (px < pz) {
+            lx = (lx >= 0 ? 1 : -1) * ex;
+          } else {
+            lz = (lz >= 0 ? 1 : -1) * ez;
+          }
+          pos.x = box.x + lx * cs + lz * sn;
+          pos.z = box.z - lx * sn + lz * cs;
+        }
+      }
+
+      for (const seg of colliders.segments) {
+        const abx = seg.bx - seg.ax;
+        const abz = seg.bz - seg.az;
+        const lenSq = abx * abx + abz * abz;
+        const t = lenSq > 1e-6 ? clamp(((pos.x - seg.ax) * abx + (pos.z - seg.az) * abz) / lenSq, 0, 1) : 0;
+        const cx = seg.ax + abx * t;
+        const cz = seg.az + abz * t;
+        const dx = pos.x - cx;
+        const dz = pos.z - cz;
+        const minR = seg.r + CHAR_RADIUS;
+        const dSq = dx * dx + dz * dz;
+        if (dSq < minR * minR) {
+          const d = Math.sqrt(dSq);
+          if (d > 1e-5) {
+            pos.x = cx + (dx / d) * minR;
+            pos.z = cz + (dz / d) * minR;
+          } else {
+            pos.x += minR;
+          }
+        }
+      }
+
+      for (const c of colliders.circles) {
+        const dx = pos.x - c.x;
+        const dz = pos.z - c.z;
+        const minR = c.r + CHAR_RADIUS;
+        const dSq = dx * dx + dz * dz;
+        if (dSq < minR * minR) {
+          const d = Math.sqrt(dSq);
+          if (d > 1e-5) {
+            pos.x = c.x + (dx / d) * minR;
+            pos.z = c.z + (dz / d) * minR;
+          } else {
+            pos.x += minR;
+          }
+        }
+      }
+
+      if (!state.onBridge && stoneRegistry) {
+        stoneRegistry.projectTallRocks(pos, currentFootY, CHAR_RADIUS, MAX_ROCK_STEP_UP, getHeight);
+      }
+    }
+  };
+
+  // Archimedes water-surface buoyancy + air-pocket wetting sag transition + Galilean relative fluid drift
+  const applyGarmentWaterBuoyancy = (dt, fluidRelLocalX, fluidRelLocalZ, timeSec) => {
+    const liveSub = state.isAirborne
+      ? Math.max(0, state.wadeDepth - state.jumpLift)
+      : state.wadeDepth;
+    // Freshly immersed dry linen traps air & floats right on surface; saturated wet linen settles ~2cm deeper
+    const wetSagMeters = 0.022 * state.waterlogSaturation;
+    const targetModelY = liveSub > 0.03 ? (liveSub + 0.012 - wetSagMeters) / PILGRIM_SCALE : -60;
+    if (dt > 0) {
+      state.smoothedBuoyY = lerp(state.smoothedBuoyY, targetModelY, Math.min(1, dt * 14));
+    } else {
+      state.smoothedBuoyY = targetModelY;
+    }
+
+    const surfY = state.smoothedBuoyY;
+    if (surfY < 8) return;
+
+    const pelvis = rig.joints.pelvis.position;
+    const ox = pelvis.x;
+    const oz = pelvis.z;
+
+    for (let mIdx = 0; mIdx < buoyantClothMeshes.length; mIdx++) {
+      const { mesh, fabric, isLowerLayer } = buoyantClothMeshes[mIdx];
+      const pos = mesh.geometry.attributes.position;
+      const layerDepthOffset =
+        fabric === 'cape' ? (isLowerLayer ? 18 : 8) : isLowerLayer ? 16 : 7;
+      const floatPlane = surfY - layerDepthOffset;
+      let modified = false;
+
+      for (let i = 0; i < pos.count; i++) {
+        const py = pos.getY(i);
+        if (py >= floatPlane + 34) continue;
+
+        const px = pos.getX(i);
+        const pz = pos.getZ(i);
+        const immersion = Math.max(0, floatPlane + 24 - py);
+        const buoyBlend = smooth01(immersion / 56);
+        if (buoyBlend <= 0.002) continue;
+
+        const waveRipple =
+          5.5 * Math.sin(timeSec * 3.1 + px * 0.022 + pz * 0.019) +
+          3.0 * Math.cos(timeSec * 2.3 - pz * 0.027);
+        const targetY = floatPlane + waveRipple - 10 * Math.tanh(Math.max(0, floatPlane - py) / 75);
+        const newY = lerp(py, Math.max(py, targetY), buoyBlend);
+        const lifted = Math.max(0, newY - py);
+
+        if (lifted > 0.02) {
+          const rx = px - ox;
+          const rz = pz - oz;
+          const rLen = Math.hypot(rx, rz) || 1;
+          const flare = Math.min(82, lifted * 0.35 * (1 - 0.2 * state.waterlogSaturation));
+          // Drift along true relative fluid flow (U_stream - V_actor) in character local space!
+          const drift = Math.min(105, lifted * 0.38);
+          const newX = px + (rx / rLen) * flare + fluidRelLocalX * drift;
+          const newZ = pz + (rz / rLen) * flare + fluidRelLocalZ * drift;
+          pos.setXYZ(i, newX, newY, newZ);
+          modified = true;
+        }
+      }
+
+      if (modified) {
+        pos.needsUpdate = true;
+        recomputeIndexedNormals(mesh.geometry);
+      }
+    }
+  };
+
+  // Sample exact world coordinates & velocities of left/right ankles, right brushing hand & staff ferrule
+  const tmpWorldVec = new T.Vector3();
+  const tmpStaffTop = new T.Vector3();
+  const tmpStaffBot = new T.Vector3();
+  const gripAxisObj = rig.joints.wristL.getObjectByName('Grip axis');
+  const staffPoleObj = gripAxisObj?.children?.[0] || null;
+
+  const updateLimbWorldKinematics = (dt) => {
+    actor.updateMatrixWorld(true);
+
+    const prevLX = state.footLX;
+    const prevLZ = state.footLZ;
+    const prevRX = state.footRX;
+    const prevRZ = state.footRZ;
+
+    rig.joints.ankleL.getWorldPosition(tmpWorldVec);
+    state.footLX = tmpWorldVec.x;
+    state.footLY = tmpWorldVec.y - 57 * PILGRIM_SCALE; // sole elevation
+    state.footLZ = tmpWorldVec.z;
+
+    rig.joints.ankleR.getWorldPosition(tmpWorldVec);
+    state.footRX = tmpWorldVec.x;
+    state.footRY = tmpWorldVec.y - 57 * PILGRIM_SCALE;
+    state.footRZ = tmpWorldVec.z;
+
+    const handJoint = rig.joints.fingersR || rig.joints.wristR;
+    handJoint.getWorldPosition(tmpWorldVec);
+    state.handRX = tmpWorldVec.x;
+    state.handRY = tmpWorldVec.y;
+    state.handRZ = tmpWorldVec.z;
+
+    // Exact y=0 free-surface intersection of the walnut lantern staff ferrule
+    state.staffSubDepth = 0;
+    if (staffPoleObj && !state.onBridge && state.wadeDepth > 0.01) {
+      tmpStaffBot.set(0, 0, 0).applyMatrix4(staffPoleObj.matrixWorld);
+      tmpStaffTop.set(0, 900, 0).applyMatrix4(staffPoleObj.matrixWorld);
+      if (tmpStaffBot.y < 0.005 && tmpStaffTop.y > 0.01) {
+        const t = (0 - tmpStaffBot.y) / (tmpStaffTop.y - tmpStaffBot.y);
+        state.staffWaterX = lerp(tmpStaffBot.x, tmpStaffTop.x, t);
+        state.staffWaterZ = lerp(tmpStaffBot.z, tmpStaffTop.z, t);
+        state.staffSubDepth = Math.min(0.45, -tmpStaffBot.y);
+      }
+    }
+
+    if (dt > 1e-4) {
+      state.footLVx = lerp(state.footLVx, (state.footLX - prevLX) / dt, Math.min(1, dt * 24));
+      state.footLVz = lerp(state.footLVz, (state.footLZ - prevLZ) / dt, Math.min(1, dt * 24));
+      state.footRVx = lerp(state.footRVx, (state.footRX - prevRX) / dt, Math.min(1, dt * 24));
+      state.footRVz = lerp(state.footRVz, (state.footRZ - prevRZ) / dt, Math.min(1, dt * 24));
+    } else {
+      state.footLVx = 0;
+      state.footLVz = 0;
+      state.footRVx = 0;
+      state.footRVz = 0;
+    }
+  };
+
+  const updateFootShadowsAndFootfalls = () => {
+    const p = rig.motion.value;
+    const wadeFade = 1 - smooth01(state.wadeDepth / 0.25) * 0.65;
+
+    footShadows.forEach((plane, idx) => {
+      const side = idx ? 'R' : 'L';
+      const h = p['h' + side];
+      const lx = (idx ? -1 : 1) * p.width;
+      const lz = p['z' + side] + 33 + 29 * p['foot' + side];
+      plane.position.set(lx, 1.2, lz);
+      plane.scale.set(168 + h, 266 + h, 1);
+      plane.material.opacity = (0.52 / (1 + h * 0.024)) * wadeFade;
+    });
+
+    if (!state.onBridge && state.wadeDepth > 0.02 && !state.isAirborne) {
+      for (const side of ['L', 'R']) {
+        const h = p['h' + side];
+        const key = 'footDown' + side;
+        const wasDown = state[key];
+        const isDown = h < 12;
+        state[key] = isDown;
+        if (isDown && !wasDown && waterEffects) {
+          const wx = side === 'L' ? state.footLX : state.footRX;
+          const wz = side === 'L' ? state.footLZ : state.footRZ;
+          const lvx = side === 'L' ? state.footLVx : state.footRVx;
+          const lvz = side === 'L' ? state.footLVz : state.footRVz;
+          waterEffects.notifyFootstep(wx, wz, lvx, lvz, state.speed, state.wadeDepth);
+        }
+      }
+    }
+  };
+
+  const syncTransform = () => {
+    actor.position.set(state.x, state.groundY, state.z);
+    actor.rotation.y = state.yaw;
+    wetUniforms.uActorGroundY.value = state.groundY;
+    wetUniforms.uWetHeight.value = state.wetHeight;
+    wetUniforms.uWetness.value = state.wetness;
+  };
+
+  syncBridgeMembership(state.x, state.z);
+  const startSup = supportSurfaceAt(state.x, state.z, state.onBridge);
+  state.groundY = startSup.y;
+  state.standingRock = startSup.rock;
+  state.wadeDepth = waterDepthForSupportY(state.x, state.z, state.groundY, state.onBridge);
+  syncTransform();
+  updateLimbWorldKinematics(0);
+  updateFootShadowsAndFootfalls();
+
+  const tmpPos = { x: 0, z: 0 };
+
+  return {
+    actor,
+    rig,
+    stoneRegistry,
+    riceInteraction,
+    waterEffects,
+    get x() {
+      return state.x;
+    },
+    get y() {
+      return state.groundY;
+    },
+    get z() {
+      return state.z;
+    },
+    get yaw() {
+      return state.yaw;
+    },
+    get crouched() {
+      return state.crouched;
+    },
+    get onBridge() {
+      return state.onBridge;
+    },
+    get standingOnRock() {
+      return Boolean(state.standingRock);
+    },
+    get wadeDepth() {
+      return state.wadeDepth;
+    },
+    get wadeGaitRatio() {
+      return state.wadeGaitRatio;
+    },
+    get riceGaitRatio() {
+      return state.riceGaitRatio;
+    },
+    get wetness() {
+      return state.wetness;
+    },
+    get wetHeight() {
+      return state.wetHeight;
+    },
+    get lanternLift() {
+      return state.lanternLift;
+    },
+    get isAirborne() {
+      return state.isAirborne;
+    },
+    get jumpLift() {
+      return state.jumpLift;
+    },
+    get action() {
+      return rig.motion.action;
+    },
+    get lanternLight() {
+      return lanternLight;
+    },
+
+    getFocusTarget(out = new T.Vector3()) {
+      const baseFocus = state.crouched ? 0.92 : 1.36;
+      return out.set(state.x, state.groundY + baseFocus + state.jumpLift * 0.25, state.z);
+    },
+
+    toggleCrouch() {
+      if (rig.motion.action === 'jump' || state.wadeDepth > DEEP_WATER_CROUCH_LIMIT) {
+        return state.crouched;
+      }
+      state.crouched = !state.crouched;
+      rig.play(state.crouched ? 'crouch' : 'stand');
+      return state.crouched;
+    },
+
+    setCrouch(flag) {
+      if (rig.motion.action === 'jump') return;
+      if (flag && state.wadeDepth > DEEP_WATER_CROUCH_LIMIT) {
+        state.crouched = false;
+        rig.play('stand');
+        return;
+      }
+      state.crouched = Boolean(flag);
+      rig.play(state.crouched ? 'crouch' : 'stand');
+    },
+
+    resetToSpawn() {
+      state.x = PILGRIM_SPAWN.x;
+      state.z = PILGRIM_SPAWN.z;
+      state.yaw = PILGRIM_SPAWN.yaw;
+      state.yawRate = 0;
+      state.vx = 0;
+      state.vz = 0;
+      state.speed = 0;
+      state.crouched = false;
+      state.onBridge = false;
+      state.isAirborne = false;
+      state.wasAirborne = false;
+      state.justLanded = false;
+      state.jumpLift = 0;
+      state.wetHeight = 0;
+      state.wetness = 0;
+      state.waterlogSaturation = 0;
+      state.lanternLift = 0;
+      state.wadeGaitRatio = 0;
+      state.riceGaitRatio = 0;
+      state.hydroDragEffort = 0;
+      state.hydroCrossEffort = 0;
+      state.smoothedBuoyY = -100;
+      syncBridgeMembership(state.x, state.z);
+      const sup = supportSurfaceAt(state.x, state.z, state.onBridge);
+      state.groundY = sup.y;
+      state.standingRock = sup.rock;
+      state.wadeDepth = waterDepthForSupportY(state.x, state.z, state.groundY, state.onBridge);
+      rig.motion.fade = null;
+      rig.motion.action = 'stand';
+      rig.motion.phase = 0;
+      rig.step(1 / 60);
+      riceInteraction?.clear();
+      waterEffects?.clear();
+      syncTransform();
+      updateLimbWorldKinematics(0);
+      updateFootShadowsAndFootfalls();
+    },
+
+    update(dt, input = null) {
+      if (!(dt > 0 && Number.isFinite(dt))) return;
+
+      const moveX = input?.moveX || 0;
+      const moveZ = input?.moveZ || 0;
+      const moveMag = Math.min(1, Math.hypot(moveX, moveZ));
+      const moving = moveMag > 0.04;
+      const sprinting = Boolean(input?.sprint) && moving;
+      const jumpPressed = Boolean(input?.jump);
+      const crouchToggled = Boolean(input?.toggleCrouch);
+
+      if (state.wadeDepth > DEEP_WATER_CROUCH_LIMIT) {
+        state.crouched = false;
+      } else if (crouchToggled && rig.motion.action !== 'jump') {
+        state.crouched = !state.crouched;
+      }
+      if ((moving || jumpPressed) && state.crouched) {
+        state.crouched = false;
+      }
+
+      const inJump = rig.motion.action === 'jump';
+      if (jumpPressed && (!inJump || rig.motion.phase > 0.85)) {
+        state.crouched = false;
+        state.jumpStartGroundY = state.groundY;
+        if (moving) {
+          state.jumpDirX = moveX / moveMag;
+          state.jumpDirZ = moveZ / moveMag;
+          state.jumpTakeoffSpeed = sprinting ? RUN_SPEED : WALK_SPEED;
+        } else {
+          state.jumpDirX = Math.sin(state.yaw);
+          state.jumpDirZ = Math.cos(state.yaw);
+          state.jumpTakeoffSpeed = 0;
+        }
+        if (inJump) {
+          rig.motion.fade = null;
+          rig.motion.phase = 0;
+        } else {
+          rig.play('jump');
+        }
+      }
+
+      const prevYaw = state.yaw;
+      const streamFlow = streamFlowAt(state.z);
+      const inRiceCanopy = Boolean(
+        !state.onBridge &&
+          state.wadeDepth < 0.04 &&
+          riceInteraction?.isInRiceZone &&
+          riceInteraction.isInRiceZone(state.x, state.z)
+      );
+
+      // Morison quadratic hydrodynamic drag + shallow-water Froude wave-making resistance
+      // + dense rice foliage drag (zero passive drift when standing still!)
+      let envSpeedFactor = 1.0;
+      let addedMassFactor = 1.0; // >1 slows acceleration & turn rate due to fluid added mass
+      if (!state.onBridge && state.wadeDepth > 0.02) {
+        const subRatio = smooth01(state.wadeDepth / 0.85);
+        addedMassFactor = 1 + 0.85 * subRatio;
+        const depthDrag = lerp(1.0, 0.53, subRatio);
+        let currentBias = 1.0;
+        if (moving) {
+          const dirX = moveX / moveMag;
+          const dirZ = moveZ / moveMag;
+          const flowAlign = dirX * streamFlow.tx + dirZ * streamFlow.tz;
+          currentBias = 1.0 + 0.18 * flowAlign * smooth01(state.wadeDepth / 0.42);
+        }
+        // Froude wave-making drag peak near Fr_h ~ 1
+        const cWave = Math.sqrt(9.81 * Math.max(0.1, state.wadeDepth));
+        const fr = state.speed / cWave;
+        const waveDragHump = 1 - 0.08 * subRatio * Math.exp(-((fr - 1.0) ** 2) / 0.35);
+        envSpeedFactor = clamp(depthDrag * currentBias * waveDragHump, 0.38, 1.04);
+      } else if (inRiceCanopy) {
+        // Dense waist-high rice stalks exert subtle foliage drag (~8% slower cautious gait)
+        envSpeedFactor = sprinting ? 0.94 : 0.91;
+      }
+
+      const turnRateScale = 1 / Math.sqrt(addedMassFactor);
+      let desiredVx = 0;
+      let desiredVz = 0;
+      let animRate = 1.0;
+
+      if (rig.motion.action === 'jump') {
+        const ph = rig.motion.phase;
+        state.wasAirborne = state.isAirborne;
+        state.isAirborne = ph >= JUMP_RELEASE && ph < JUMP_TOUCH;
+
+        if (!state.wasAirborne && state.isAirborne && state.wadeDepth > 0.04) {
+          waterEffects?.notifyJumpSplash(state.x, state.z, state.wadeDepth, true);
+        }
+
+        if (ph < JUMP_RELEASE) {
+          state.jumpLift = 0;
+          state.jumpStartGroundY = state.groundY;
+          if (moving) {
+            const dirX = moveX / moveMag;
+            const dirZ = moveZ / moveMag;
+            const targetYaw = Math.atan2(dirX, dirZ);
+            state.yaw += shortestAngleDelta(state.yaw, targetYaw) * Math.min(1, dt * 11 * turnRateScale);
+            const preSpeed = (sprinting ? RUN_SPEED : WALK_SPEED) * 0.45 * envSpeedFactor;
+            desiredVx = dirX * preSpeed;
+            desiredVz = dirZ * preSpeed;
+            state.jumpDirX = dirX;
+            state.jumpDirZ = dirZ;
+            state.jumpTakeoffSpeed = sprinting ? RUN_SPEED : WALK_SPEED;
+          }
+        } else if (state.isAirborne) {
+          const airT = sat((ph - JUMP_RELEASE) / (JUMP_TOUCH - JUMP_RELEASE));
+          state.jumpLift = 4 * airT * (1 - airT) * (428 * PILGRIM_SCALE);
+          if (moving) {
+            const dirX = moveX / moveMag;
+            const dirZ = moveZ / moveMag;
+            const targetYaw = Math.atan2(dirX, dirZ);
+            state.yaw += shortestAngleDelta(state.yaw, targetYaw) * Math.min(1, dt * 6.5);
+            const airSpeed = sprinting ? 5.35 : 3.65;
+            desiredVx = dirX * airSpeed;
+            desiredVz = dirZ * airSpeed;
+          } else if (state.jumpTakeoffSpeed > 0) {
+            desiredVx = state.jumpDirX * state.jumpTakeoffSpeed * 0.85;
+            desiredVz = state.jumpDirZ * state.jumpTakeoffSpeed * 0.85;
+          }
+        } else {
+          state.jumpLift = 0;
+          if (moving) {
+            const dirX = moveX / moveMag;
+            const dirZ = moveZ / moveMag;
+            const targetYaw = Math.atan2(dirX, dirZ);
+            state.yaw += shortestAngleDelta(state.yaw, targetYaw) * Math.min(1, dt * 9 * turnRateScale);
+            const landSpeed = (sprinting ? RUN_SPEED : WALK_SPEED) * 0.55 * envSpeedFactor;
+            desiredVx = dirX * landSpeed;
+            desiredVz = dirZ * landSpeed;
+            if (ph >= 0.81) {
+              rig.play(sprinting ? 'run' : 'walk');
+            }
+          } else if (ph >= 0.94) {
+            rig.play('stand');
+          }
+        }
+      } else {
+        state.wasAirborne = state.isAirborne;
+        state.isAirborne = false;
+        state.jumpLift = 0;
+
+        if (moving) {
+          const dirX = moveX / moveMag;
+          const dirZ = moveZ / moveMag;
+          const targetYaw = Math.atan2(dirX, dirZ);
+          state.yaw += shortestAngleDelta(state.yaw, targetYaw) * Math.min(1, dt * 11.5 * turnRateScale);
+
+          const baseSpeed = (sprinting ? RUN_SPEED : WALK_SPEED) * moveMag * envSpeedFactor;
+          desiredVx = dirX * baseSpeed;
+          desiredVz = dirZ * baseSpeed;
+          rig.play(sprinting ? 'run' : 'walk');
+          // Because stride length contracts in water/rice, cadence only drops moderately!
+          animRate = (sprinting ? 1.38 : 1.28) * lerp(0.82, 1, sat(envSpeedFactor));
+        } else {
+          rig.play(state.crouched ? 'crouch' : 'stand');
+        }
+      }
+
+      // Hydrodynamic added mass increases effective inertia in deep water
+      const baseAccel = state.isAirborne ? 8.5 : moving ? 14.0 : 16.0;
+      const accelRate = baseAccel / addedMassFactor;
+      state.vx = lerp(state.vx, desiredVx, Math.min(1, dt * accelRate));
+      state.vz = lerp(state.vz, desiredVz, Math.min(1, dt * accelRate));
+
+      tmpPos.x = state.x + state.vx * dt;
+      tmpPos.z = state.z + state.vz * dt;
+
+      const currentFootY = state.groundY + state.jumpLift;
+      syncBridgeMembership(tmpPos.x, tmpPos.z);
+      projectOutOfColliders(tmpPos, currentFootY);
+
+      const actualDx = tmpPos.x - state.x;
+      const actualDz = tmpPos.z - state.z;
+      state.speed = Math.hypot(actualDx, actualDz) / Math.max(dt, 1e-4);
+      state.x = tmpPos.x;
+      state.z = tmpPos.z;
+      syncBridgeMembership(state.x, state.z);
+
+      const maxReachableRockTop = currentFootY + MAX_ROCK_STEP_UP;
+      const sup = supportSurfaceAt(state.x, state.z, state.onBridge, maxReachableRockTop);
+      state.standingRock = sup.rock;
+
+      if (state.isAirborne) {
+        const airT = sat((rig.motion.phase - JUMP_RELEASE) / (JUMP_TOUCH - JUMP_RELEASE));
+        state.groundY = lerp(state.jumpStartGroundY, sup.y, smooth01(airT));
+      } else {
+        state.groundY = lerp(state.groundY, sup.y, Math.min(1, dt * 18));
+      }
+
+      state.wadeDepth = waterDepthForSupportY(state.x, state.z, state.groundY, state.onBridge);
+      state.justLanded = state.wasAirborne && !state.isAirborne;
+      if (state.justLanded && state.wadeDepth > 0.03) {
+        waterEffects?.notifyJumpSplash(state.x, state.z, state.wadeDepth, false);
+      }
+
+      // Capillary wet-line accumulation & fabric waterlogging transition
+      const liveSubmerge = state.isAirborne
+        ? Math.max(0, state.wadeDepth - state.jumpLift)
+        : state.wadeDepth;
+      if (liveSubmerge > 0.015) {
+        state.wetHeight = Math.max(state.wetHeight, liveSubmerge + 0.035);
+        state.wetness = lerp(state.wetness, 1.0, Math.min(1, dt * 7.5));
+        state.waterlogSaturation = lerp(state.waterlogSaturation, 1.0, Math.min(1, dt * 0.75));
+      } else {
+        state.waterlogSaturation = lerp(state.waterlogSaturation, 0.0, Math.min(1, dt * 0.45));
+        if (state.wetness > 0) {
+          state.wetness *= Math.exp(-dt / 5.4);
+          state.wetHeight = Math.max(0, state.wetHeight - 0.036 * dt);
+          if (state.wetness < 0.008) {
+            state.wetness = 0;
+            state.wetHeight = 0;
+          }
+        }
+      }
+
+      // Smooth biomechanical gait blend weights
+      const targetWadeGait = smooth01((liveSubmerge - 0.07) / 0.62);
+      state.wadeGaitRatio = lerp(state.wadeGaitRatio, targetWadeGait, Math.min(1, dt * 7.5));
+
+      const targetRiceGait = inRiceCanopy ? 1.0 : 0.0;
+      state.riceGaitRatio = lerp(state.riceGaitRatio, targetRiceGait, Math.min(1, dt * 6.0));
+
+      const targetLanternLift = smooth01((liveSubmerge - 0.2) / 0.55);
+      state.lanternLift = lerp(state.lanternLift, targetLanternLift, Math.min(1, dt * 6.5));
+
+      // Galilean relative water velocity (U_stream - V_actor) for drag lean & cloth trailing
+      const streamVx = streamFlow.tx * STREAM_SPEED;
+      const streamVz = streamFlow.tz * STREAM_SPEED;
+      const fluidRelWorldX = streamVx - state.vx;
+      const fluidRelWorldZ = streamVz - state.vz;
+      const cosY = Math.cos(state.yaw);
+      const sinY = Math.sin(state.yaw);
+      const fluidRelLocalX = fluidRelWorldX * cosY - fluidRelWorldZ * sinY;
+      const fluidRelLocalZ = fluidRelWorldX * sinY + fluidRelWorldZ * cosY;
+
+      // Forward drag effort against chest/legs (positive when pushing forward against water)
+      const headOnWaterSpeed = Math.max(0, -fluidRelLocalZ);
+      state.hydroDragEffort = lerp(
+        state.hydroDragEffort,
+        clamp(headOnWaterSpeed / 3.0, 0, 1.35),
+        Math.min(1, dt * 8.0)
+      );
+      // Lateral water load (+X left in local space -> character braces gently into incoming cross-flow)
+      state.hydroCrossEffort = lerp(
+        state.hydroCrossEffort,
+        clamp(fluidRelLocalX / 1.8, -1.0, 1.0),
+        Math.min(1, dt * 7.5)
+      );
+
+      state.yawRate = shortestAngleDelta(prevYaw, state.yaw) / Math.max(dt, 1e-4);
+      const submergeRatio = smooth01((liveSubmerge - 0.18) / 0.65);
+
+      const windSample = wind?.sampleAt ? wind.sampleAt(state.x, state.z) : null;
+      coupledWind.setContext({
+        sample: windSample,
+        charYaw: state.yaw,
+        yawRate: state.yawRate,
+        submergeRatio,
+        fluidRelLocalX,
+        fluidRelLocalZ,
+      });
+
+      // Step motion -> environmental kinematics -> 2-bone IK -> cloth physics!
+      rig.step(dt * animRate);
+      applyGarmentWaterBuoyancy(dt, fluidRelLocalX, fluidRelLocalZ, coupledWind.time);
+
+      syncTransform();
+      updateLimbWorldKinematics(dt);
+      updateFootShadowsAndFootfalls();
+
+      riceInteraction?.update(dt, state);
+      waterEffects?.update(dt, state);
+    },
+
+    stageForRender(view = 'birdseye') {
+      let x = PILGRIM_SPAWN.x;
+      let z = PILGRIM_SPAWN.z;
+      let yaw = PILGRIM_SPAWN.yaw;
+      let action = 'walk';
+      let phaseOffset = 0.14;
+      let onBridge = false;
+
+      if (view === 'closeup') {
+        x = -8.65;
+        z = getLane(x) + 0.08;
+        const slope = (getLane(x + 0.2) - getLane(x - 0.2)) / 0.4;
+        yaw = Math.atan2(1, slope);
+        action = 'walk';
+        phaseOffset = 0.62;
+        onBridge = true;
+      } else if (view === 'water') {
+        z = 6.32;
+        const mid = river(z);
+        const spanW = width(z);
+        x = mid + spanW * 0.44;
+        for (let s = 0.25; s <= 0.78; s += 0.015) {
+          const candX = mid + spanW * s;
+          const sup = supportSurfaceAt(candX, z, false);
+          const d = waterDepthForSupportY(candX, z, sup.y, false);
+          if (!sup.rock && d >= 0.31 && d <= 0.39) {
+            x = candX;
+            break;
+          }
+        }
+        yaw = -2.18;
+        action = 'walk';
+        phaseOffset = 0.64; // High-stepping swing foot lifting cleanly through water!
+        onBridge = false;
+      }
+
+      state.x = x;
+      state.z = z;
+      state.yaw = yaw;
+      state.onBridge = onBridge;
+      state.crouched = false;
+      state.isAirborne = false;
+      state.jumpLift = 0;
+      const sup = supportSurfaceAt(x, z, onBridge);
+      state.groundY = sup.y;
+      state.standingRock = sup.rock;
+      state.wadeDepth = waterDepthForSupportY(x, z, state.groundY, onBridge);
+      state.wetHeight = state.wadeDepth > 0.02 ? state.wadeDepth + 0.04 : 0;
+      state.wetness = state.wadeDepth > 0.02 ? 1.0 : 0;
+      state.waterlogSaturation = state.wadeDepth > 0.02 ? 0.35 : 0;
+      state.wadeGaitRatio = smooth01((state.wadeDepth - 0.07) / 0.62);
+      state.riceGaitRatio =
+        !onBridge && state.wadeDepth < 0.04 && riceInteraction?.isInRiceZone?.(x, z) ? 1.0 : 0.0;
+      state.lanternLift = smooth01((state.wadeDepth - 0.2) / 0.55);
+      state.speed = action === 'walk' ? 1.65 : 0;
+
+      const streamFlow = streamFlowAt(z);
+      const vx = Math.sin(yaw) * state.speed;
+      const vz = Math.cos(yaw) * state.speed;
+      const fluidRelWorldX = streamFlow.tx * STREAM_SPEED - vx;
+      const fluidRelWorldZ = streamFlow.tz * STREAM_SPEED - vz;
+      const cosY = Math.cos(yaw);
+      const sinY = Math.sin(yaw);
+      const fluidRelLocalX = fluidRelWorldX * cosY - fluidRelWorldZ * sinY;
+      const fluidRelLocalZ = fluidRelWorldX * sinY + fluidRelWorldZ * cosY;
+      state.hydroDragEffort = clamp(Math.max(0, -fluidRelLocalZ) / 3.0, 0, 1.2);
+
+      coupledWind.setContext({
+        sample: {
+          strength: 0.92,
+          targetStrength: 0.92,
+          dirX: 0.96,
+          dirZ: -0.28,
+          gust: 0.54,
+          eddy: 0.61,
+          gustEnv: 0.9,
+        },
+        charYaw: yaw,
+        yawRate: 0,
+        submergeRatio: smooth01((state.wadeDepth - 0.18) / 0.65),
+        fluidRelLocalX,
+        fluidRelLocalZ,
+      });
+
+      rig.motion.fade = null;
+      rig.motion.action = action;
+      rig.motion.phase = 0;
+      const warmupSteps = Math.max(96, Math.round((durations[action] + phaseOffset * durations[action]) * 60));
+      for (let i = 0; i < warmupSteps; i++) {
+        rig.step(1 / 60, i === warmupSteps - 1);
+      }
+      applyGarmentWaterBuoyancy(0, fluidRelLocalX, fluidRelLocalZ, coupledWind.time);
+
+      syncTransform();
+      updateLimbWorldKinematics(0);
+      updateFootShadowsAndFootfalls();
+
+      if (view === 'water' && state.wadeDepth > 0.02) {
+        waterEffects?.stageForWaterRender(
+          x,
+          z,
+          yaw,
+          state.wadeDepth,
+          state.footLX,
+          state.footLZ,
+          state.footRX,
+          state.footRZ,
+          state.staffWaterX,
+          state.staffWaterZ,
+          state.staffSubDepth
+        );
+      } else if (view === 'birdseye' && riceInteraction) {
+        riceInteraction.update(1 / 60, { ...state, vx, vz, speed: 2.2 });
+      }
+    },
+  };
+}

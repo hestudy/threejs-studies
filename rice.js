@@ -224,18 +224,22 @@ function verge(flower) {
   return g.finish()
 }
 
-export function plantRice({scene,straw,trees,h,road,bank,lane,rand}) {
+export function plantRice({scene,straw,trees,h,road,bank,lane,rand,stoneRegistry}) {
   const patches=[]
   const grass=[null,0xfffbe3,0xff582f,0xffca11].map(verge)
   const matrix=new T.Matrix4()
   const tilesX=16, tilesZ=14, dx=66/tilesX, dz=56.1/tilesZ
   const grid=11
   const margins=grass.map(()=>[])
-  function pack(list,matrices,colors) {
-    list.forEach(({x,y,z,angle,scale,tint},i)=>{
+  function pack(list,matrices,colors,repels) {
+    list.forEach(({x,y,z,angle,scale,tint,repelX=0,repelZ=0},i)=>{
       matrix.makeRotationY(angle).scale(V(scale,scale,scale))
       matrix.setPosition(x,y,z).toArray(matrices,i*16)
       tint.toArray(colors,i*3)
+      if(repels){
+        repels[i*2]=repelX
+        repels[i*2+1]=repelZ
+      }
     })
   }
 
@@ -251,36 +255,57 @@ export function plantRice({scene,straw,trees,h,road,bank,lane,rand}) {
         trees.some(([u,v,s])=>abs(x-u)<s&&hypot(x-u,z-v)<s)
       if(edge) {
         for(let m=0;m<3;m++) {
-          const u=x+rand(-.16,.16),v=z+rand(-.16,.16)
+          let u=x+rand(-.16,.16),v=z+rand(-.16,.16)
           const flower=rand(0,1)<.17 ? Math.floor(rand(1,4)) : 0
-          margins[flower].push({x:u,y:h(u,v),z:v,angle:rand(0,6.28),scale:rand(.55,1.25),
-            tint:flower?C(0xffffff):C(0x8acb75).lerp(C(0xfffcdd),rand(0,1))})
+          let sc=rand(.55,1.25)
+          const tint=flower?C(0xffffff):C(0x8acb75).lerp(C(0xfffcdd),rand(0,1))
+          const ang=rand(0,6.28)
+          let repelX=0,repelZ=0
+          if(stoneRegistry){
+            const uy=h(u,v)
+            const q=stoneRegistry.queryFoliage(u,v,uy,true)
+            if(q.culled)continue
+            u+=q.offsetX;v+=q.offsetZ
+            sc*=q.scaleMul
+            repelX=q.repelX;repelZ=q.repelZ
+          }
+          margins[flower].push({x:u,y:h(u,v),z:v,angle:ang,scale:sc,tint,repelX,repelZ})
         }
         continue
       }
       const flow=sin(x*.88+z*1.54+sin(x*.9-z*.56)*1.36)
       const patch=.44+.32*sin(.64*x+.58*z+1.8*sin(z*.6))+.15*cos(1.5*z-.54*x)+.18*flow
-      const scale=rand(.88,1.09)*(1+.079*flow)
+      let scale=rand(.88,1.09)*(1+.079*flow)
       const tint=C(0xe3a13b).lerp(C(0xfffee9),clamp(patch+rand(-.05,.30)))
         .multiplyScalar(rand(.83,1.17))
       const angle=flow*.61+rand(-1.13,1.13)
-      cells[Math.floor(j/4)*3+Math.floor(k/4)].push({x,y,z,scale,tint,angle})
+      let px=x,pz=z,py=y,repelX=0,repelZ=0
+      if(stoneRegistry){
+        const q=stoneRegistry.queryFoliage(px,pz,py,false)
+        if(q.culled)continue
+        px+=q.offsetX;pz+=q.offsetZ;py=h(px,pz)
+        scale*=q.scaleMul
+        repelX=q.repelX;repelZ=q.repelZ
+      }
+      cells[Math.floor(j/4)*3+Math.floor(k/4)].push({x:px,y:py,z:pz,scale,tint,angle,repelX,repelZ})
     }
     for(const cell of cells) {
       const count=cell.length
       if(!count)continue
-      const matrices=new Float32Array(count*16), colors=new Float32Array(count*3)
-      pack(cell,matrices,colors)
+      const matrices=new Float32Array(count*16), colors=new Float32Array(count*3), repels=new Float32Array(count*2)
+      pack(cell,matrices,colors,repels)
       const bounds=new T.Sphere().setFromPoints(cell.map(({x,y,z})=>V(x,y+.55,z)))
       bounds.radius+=1.75 // includes the fully bent tips, not just the roots
-      patches.push({matrices,colors,count,bounds,level:-1})
+      patches.push({matrices,colors,repels,count,bounds,level:-1})
     }
   }
   margins.forEach((plants,i)=>{
     const list=plants.filter(({x,z})=>x< -11.62||x> -2.38||abs(z-lane(x))>1.53)
     const mesh=new T.InstancedMesh(grass[i],straw,list.length)
     mesh.instanceColor=new T.InstancedBufferAttribute(new Float32Array(list.length*3),3)
-    pack(list,mesh.instanceMatrix.array,mesh.instanceColor.array)
+    const repelAttr=new T.InstancedBufferAttribute(new Float32Array(list.length*2),2)
+    pack(list,mesh.instanceMatrix.array,mesh.instanceColor.array,repelAttr.array)
+    mesh.geometry.setAttribute('aRepel',repelAttr)
     mesh.receiveShadow=true
     scene.add(mesh)
   })
@@ -292,10 +317,15 @@ export function plantRice({scene,straw,trees,h,road,bank,lane,rand}) {
 function riceVisibility(scene,straw,patches) {
   const total=patches.reduce((n,p)=>n+p.count,0)
   const meshes=[0,1,2].map(level=>{
-    const mesh=new T.InstancedMesh(tuft(level),straw,total)
+    const geo=tuft(level)
+    const repelAttr=new T.InstancedBufferAttribute(new Float32Array(total*2),2)
+    repelAttr.setUsage(T.DynamicDrawUsage)
+    geo.setAttribute('aRepel',repelAttr)
+    const mesh=new T.InstancedMesh(geo,straw,total)
     mesh.instanceMatrix.setUsage(T.DynamicDrawUsage)
     mesh.instanceColor=new T.InstancedBufferAttribute(new Float32Array(total*3),3)
     mesh.instanceColor.setUsage(T.DynamicDrawUsage)
+    mesh.userData.repelAttr=repelAttr
     mesh.frustumCulled=false
     mesh.receiveShadow=true
     mesh.count=0
@@ -326,12 +356,13 @@ function riceVisibility(scene,straw,patches) {
       const mesh=meshes[patch.level]
       mesh.instanceMatrix.array.set(patch.matrices,mesh.count*16)
       mesh.instanceColor.array.set(patch.colors,mesh.count*3)
+      mesh.userData.repelAttr.array.set(patch.repels,mesh.count*2)
       mesh.count+=patch.count
     }
     for(const mesh of meshes) {
       mesh.visible=mesh.count>0
       if(!mesh.visible)continue
-      for(const attr of [mesh.instanceMatrix,mesh.instanceColor]) {
+      for(const attr of [mesh.instanceMatrix,mesh.instanceColor,mesh.userData.repelAttr]) {
         attr.clearUpdateRanges()
         attr.addUpdateRange(0,mesh.count*attr.itemSize)
         attr.needsUpdate=true

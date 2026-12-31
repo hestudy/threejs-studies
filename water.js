@@ -114,7 +114,7 @@ function contactMap(river,meshes,obstacles) {
 
 // Low, lichen-streaked outcrops, with a few broken-off satellites. These are
 // real occluders and shadow casters, unlike the fine submerged gravel below.
-function outcrops(scene,river,width,h,obstacles,random) {
+function outcrops(scene,river,width,h,obstacles,random,stoneRegistry) {
   const p=[],colors=[],stone=new T.IcosahedronGeometry(1,1)
   const points=stone.attributes.position,pt=new T.Vector3()
   const palette=[0x73685b,0x77736c,0x696564,0x898372,0x958a7b]
@@ -137,6 +137,12 @@ function outcrops(scene,river,width,h,obstacles,random) {
       for(let j=0;j<3;j++)colors.push(tint.r,tint.g,tint.b)
     }
     if(base<0&&tall>0)obstacles.push([x,z,.8*r])
+    if(stoneRegistry){
+      stoneRegistry.add({
+        x,z,rx:r*1.04,rz:r*.78,angle,yBase:base,yTop:tall,
+        climbable:r>=.16,repelWeight:r>=.14?1:.65
+      })
+    }
   }
   for(const [z,side,r] of [[-29,.1,.5],[-25,-.56,.36],[-18,.51,.46],[-11,-.45,.53],
     [-7,.57,.41],[-3,-.34,.4],[.14,.49,.37],[1.05,-.57,.3],
@@ -259,11 +265,239 @@ function underwater(mesh,uniforms,kind) {
 }
 
 const shared=`
-  uniform float uTime,uWind,uGustEnv;
-  uniform vec2 uWindDir,uOffsetA,uOffsetB;
+  uniform float uTime,uWind,uGustEnv,uWakeTime;
+  uniform vec2 uWindDir,uOffsetA,uOffsetB,uActorWaterDir;
+  uniform vec4 uActorWater;
+  uniform vec4 uLegL,uLegR,uLegFlowL,uLegFlowR,uBodyWake,uBodyFlow,uStaffWater;
+  uniform vec4 uWakeTrail[14];
+  uniform vec4 uWavePackets[10];
   uniform sampler2D ripple,contacts;
   varying vec3 vWater,vChannel;
   varying float vWind;
+
+  // C2-continuous compact window vanishing in value & slope at u = 1
+  float c2Win(float u) {
+    float t = clamp(1.0 - u, 0.0, 1.0);
+    return t * t * (1.0 + 2.0 * clamp(u, 0.0, 1.0));
+  }
+
+  // Potential-flow 2D dipole streamline deflection + leeward entrainment around a submerged cylinder:
+  // Bends the stream's flow texture coordinates so ripples, chop & bubbles visibly part around the legs!
+  vec2 cylinderFlowDeflect(vec2 p, vec4 cyl, vec4 cylFlow) {
+    if (cyl.z <= 0.01) return vec2(0.0);
+    vec2 rel = p - cyl.xy;
+    float rSq = dot(rel, rel);
+    float maxR = cyl.w * 7.5;
+    if (rSq >= maxR * maxR) return vec2(0.0);
+    float r = sqrt(rSq);
+    float win = c2Win(r / maxR);
+    vec2 inDir = cylFlow.xy; // +inDir = downstream relative flow direction
+    vec2 perp = vec2(-inDir.y, inDir.x);
+    float s = dot(rel, inDir);
+    float n = dot(rel, perp);
+    float R2 = cyl.w * cyl.w * 1.45;
+    // Lateral streamline parting around flanks + slight downstream drag entrainment in lee cavity
+    float lateralPart = (R2 * n) / (rSq + R2 * 0.85) * 1.35;
+    float wakeDrag = -exp(-n * n / (R2 * 1.8)) * smoothstep(-cyl.w * 0.4, cyl.w * 2.2, s) * cyl.w * 0.42;
+    return (perp * lateralPart + inDir * wakeDrag) * win * clamp(cyl.z / 0.28, 0.25, 1.0);
+  }
+
+  // Open-channel surface-piercing bluff cylinder hydrodynamics:
+  //   out.x     = free-surface elevation delta (bow run-up > 0, flank Bernoulli draw-down < 0, lee depression < 0)
+  //   out.yz    = analytical surface slope (dx, dz)
+  //   out.w     = separated shear-layer wake turbulence energy (analogous to rock contact.g!)
+  //   contactD  = signed distance to upstream/flank attached meniscus (analogous to rock dist for native lace!)
+  //   cavityOut = leeward dead-water recirculation pocket [0..1]
+  vec4 evalOpenChannelCylinder(
+    vec2 p,
+    vec4 cyl,
+    vec4 cylFlow,
+    vec2 turbWarp,
+    inout float contactD,
+    inout float cavityOut
+  ) {
+    if (cyl.z <= 0.01) return vec4(0.0);
+    vec2 rawRel = p - cyl.xy;
+    float rawR = length(rawRel);
+    float R = max(0.045, cyl.w);
+    float maxReach = R * 9.5 + 0.35;
+    if (rawR >= maxReach) return vec4(0.0);
+
+    vec2 inDir = cylFlow.xy; // +inDir = downstream relative flow; -inDir = upstream stagnation face!
+    vec2 perp = vec2(-inDir.y, inDir.x);
+
+    // Coordinates in flow-aligned cylinder frame (warped subtly by creek turbulence)
+    vec2 rel = rawRel + turbWarp * 0.048;
+    float r = max(0.015, length(rel));
+    float s = dot(rel, inDir);   // s < 0 upstream stagnation, s > 0 downstream wake
+    float n = dot(rel, perp);
+    float absN = abs(n);
+    float win = c2Win(rawR / maxReach);
+
+    float sub = clamp(cyl.z / 0.38, 0.2, 1.1);
+    float relSpd = cylFlow.z;
+    float frD = clamp(cylFlow.w, 0.1, 2.2);
+    float dynHead = clamp(0.28 + 0.52 * frD, 0.28, 1.35) * sub;
+
+    // 1) Attached Waterline Meniscus Distance (upstream stagnation nose & flanks up to +-108 deg separation!)
+    float cosUpstream = clamp(-s / r, -1.0, 1.0); // +1 at upstream nose, 0 at 90-deg flanks, -1 in lee
+    float attachMask = smoothstep(-0.34, 0.28, cosUpstream);
+    if (attachMask > 0.02) {
+      float surfDist = max(0.0, rawR - R * 0.92);
+      // Inflate effective distance on the separated lee side so crisp attached lace peels off cleanly at flanks
+      float effDist = mix(0.45, surfDist, attachMask);
+      contactD = min(contactD, effDist);
+    }
+
+    // 2) Upstream Stagnation Bow Run-Up & Horseshoe Vortex Wrap Crest (s < 0 -> kinetic to potential head)
+    float upAngle = max(0.0, cosUpstream);
+    float bowDist = (r - R * 1.05) / (R * 1.35);
+    float bowRunup = exp(-bowDist * bowDist * 1.8) * pow(upAngle, 1.35) * dynHead * 0.020;
+
+    // Detached horseshoe roller arc wrapping from upstream nose around flanks
+    float shoeCurve = length(vec2(max(0.0, -s + R * 0.25) * 1.15, absN * 0.88)) - R * 1.85;
+    float shoeEnv = exp(-(shoeCurve * shoeCurve) / (R * R * 1.9)) * smoothstep(-R * 1.4, R * 0.4, -s) * dynHead;
+    float shoeOsc = cos(shoeCurve * 26.0 - uWakeTime * 5.2);
+    float hShoe = shoeEnv * 0.0065 * shoeOsc;
+
+    // 3) Bernoulli Flank Acceleration Draw-Down (at +-85 deg shoulders, flow accelerates ~2x -> surface drops!)
+    float sinFlank = 1.0 - cosUpstream * cosUpstream; // peaks at 1.0 on left/right shoulders
+    float flankRadial = exp(-pow((r - R * 1.28) / (R * 1.1), 2.0));
+    float hFlank = -flankRadial * sinFlank * dynHead * 0.011;
+
+    // 4) Leeward Recirculation Cavity (low-pressure dead-water dimple directly behind cylinder, s > 0, |n| < 0.72 R)
+    float leeAlong = smoothstep(0.0, R * 0.55, s) * (1.0 - smoothstep(R * 1.4, R * 4.8, s));
+    float leeCore = exp(-(n * n) / (R * R * 0.62)) * leeAlong * sub;
+    cavityOut = max(cavityOut, leeCore * clamp(0.5 + 0.45 * frD, 0.4, 1.0));
+    float hCavity = -leeCore * dynHead * 0.011;
+
+    // 5) Twin Separated Shear Layers peeling off +-R*0.86 shoulders (matching native rock wake geometry!)
+    float wakeLen = min(1.55, 0.28 + R * (2.5 + 2.35 * clamp(relSpd / 1.8, 0.18, 1.25)));
+    float uWake = s / max(0.18, wakeLen);
+    float shearEnergy = 0.0;
+    float hShear = 0.0;
+    vec2 sShear = vec2(0.0);
+    if (uWake > -0.14 && uWake < 1.0) {
+      float alongEnv = smoothstep(-0.14, 0.10, uWake) * (1.0 - uWake * uWake);
+      float shearHalfW = 0.038 + R * 0.26 + 0.068 * max(0.0, uWake);
+      float trackOuter = R * 0.88 + max(0.0, uWake) * wakeLen * 0.22;
+      float trackInner = R * 0.70 + max(0.0, uWake) * wakeLen * 0.09;
+      float a = (absN - trackOuter) / shearHalfW;
+      float b = (absN - trackInner) / shearHalfW;
+      float ribbon = min(1.0, exp(-a * a) + 0.5 * exp(-b * b));
+      shearEnergy = alongEnv * ribbon * clamp(0.42 + 0.58 * (relSpd / 1.65), 0.36, 1.05) * sub;
+
+      // Subtle diverging Kelvin wavelet ripple along the separated shear layers
+      float ripPhase = a * 2.5 - s * 13.5 + uWakeTime * 6.4;
+      hShear = shearEnergy * 0.006 * cos(ripPhase);
+      sShear = (perp * sign(n) * (-2.4) + inDir * 4.6) * (shearEnergy * 0.015 * sin(ripPhase));
+    }
+
+    float hTotal = (bowRunup + hShoe + hFlank + hCavity + hShear) * win;
+    vec2 rDir = rel / r;
+    vec2 slopeLocal =
+      rDir * (-(bowRunup * 3.2 + hFlank * 2.6 + hCavity * 2.0) / max(R, 0.07)) +
+      rDir * (-shoeEnv * 0.14 * sin(shoeCurve * 26.0 - uWakeTime * 5.2)) +
+      sShear;
+
+    return vec4(hTotal, slopeLocal * win, shearEnergy * win);
+  }
+
+  // Evaluate full open-channel obstacle field: twin legs + staff ferrule + Lagrangian wake trail + step rings
+  vec4 evalCharacterWake(
+    vec2 p,
+    float depthMask,
+    vec2 turbWarp,
+    out float charContactDist,
+    out float leeCavity
+  ) {
+    charContactDist = 99.0;
+    leeCavity = 0.0;
+
+    vec4 wL = evalOpenChannelCylinder(p, uLegL, uLegFlowL, turbWarp, charContactDist, leeCavity);
+    vec4 wR = evalOpenChannelCylinder(p, uLegR, uLegFlowR, turbWarp, charContactDist, leeCavity);
+
+    // Surface-skimming floating skirt/cape bluff envelope when wading deeper than hem level (>0.26m)
+    vec4 wB = vec4(0.0);
+    float bodyCavity = 0.0;
+    if (uBodyWake.z > 0.01) {
+      wB = evalOpenChannelCylinder(p, uBodyWake, uBodyFlow, turbWarp, charContactDist, bodyCavity) * 0.88;
+      leeCavity = max(leeCavity, bodyCavity);
+    }
+
+    // Optional miniature obstacle wake where the lantern staff ferrule dips into shallow creek water
+    vec4 wS = vec4(0.0);
+    if (uStaffWater.z > 0.01) {
+      vec4 staffCyl = vec4(uStaffWater.xy, uStaffWater.z, 0.034);
+      vec4 staffFlow = vec4(uLegFlowL.xy, uStaffWater.w, clamp(uStaffWater.w / 0.56, 0.2, 1.8));
+      wS = evalOpenChannelCylinder(p, staffCyl, staffFlow, turbWarp, charContactDist, leeCavity) * 0.68;
+    }
+
+    float hSum = wL.x + wR.x + wB.x + wS.x;
+    vec2 slopeSum = wL.yz + wR.yz + wB.yz + wS.yz;
+    // Combine overlapping shear-layer energies smoothly & shelter the interior dead-water recirculation pocket!
+    float legShear = max(wL.w, wR.w) + 0.25 * min(wL.w, wR.w);
+    float shearTurb = max(max(legShear * (1.0 - 0.72 * bodyCavity), wB.w), wS.w);
+
+    // Curved river-advected Lagrangian wake vorticity parcels shed from separated outer shoulders
+    float trailTurb = 0.0;
+    for (int i = 0; i < 14; i++) {
+      vec4 nd = uWakeTrail[i];
+      if (nd.w > 0.008) {
+        vec2 rel = (p + turbWarp * 0.075) - nd.xy;
+        float r = length(rel);
+        float maxR = nd.z * 2.3;
+        if (r < maxR) {
+          float w = c2Win(r / maxR);
+          // Hollowed vortex-ring shear rim: clear calm core, lacy turbulence at r ~ 0.80 * nd.z
+          float rim = exp(-pow((r - nd.z * 0.80) / (nd.z * 0.44), 2.0));
+          float e = nd.w * w * (0.08 + 0.92 * rim);
+          trailTurb = max(trailTurb, e);
+          float eddyOsc = sin(r * 18.0 - uWakeTime * 5.4 + float(i) * 1.7);
+          hSum += e * 0.0035 * eddyOsc;
+          slopeSum += (rel / max(r, 0.03)) * (e * 0.055 * cos(r * 18.0 - uWakeTime * 5.4 + float(i) * 1.7));
+        }
+      }
+    }
+
+    // Discrete dispersive footstep & jump-splash gravity-capillary rings
+    float splashFoam = 0.0;
+    for (int i = 0; i < 10; i++) {
+      vec4 pkt = uWavePackets[i];
+      float age = uWakeTime - pkt.z;
+      const float maxAge = 1.85;
+      if (pkt.w > 0.01 && age >= 0.0 && age < maxAge) {
+        vec2 rel = (p + turbWarp * (0.035 + 0.045 * age)) - pkt.xy;
+        float r = length(rel);
+        float front = 0.10 + age * 1.14;
+        float width = 0.14 + age * 0.13;
+        float diff = (r - front) / width;
+        if (abs(diff) < 2.2) {
+          float lifeFade = 1.0 - age / maxAge;
+          lifeFade *= lifeFade;
+          float radialWin = 1.0 - smoothstep(1.3, 2.2, abs(diff));
+          float env = exp(-diff * diff * 1.15) * lifeFade * radialWin * pkt.w;
+          float kDisp = mix(24.0, 15.0, smoothstep(-1.2, 1.2, diff));
+          float phase = (r - front) * kDisp - age * 2.0;
+          float wCos = cos(phase);
+          float wSin = sin(phase);
+          hSum += env * 0.012 * wCos;
+          vec2 rDir = rel / max(r, 0.032);
+          slopeSum += rDir * (-env * 0.13 * wSin);
+          float earlySplash = (1.0 - smoothstep(0.04, 0.28, age)) * (1.0 - smoothstep(0.16, 0.38, r));
+          splashFoam += env * earlySplash * 0.48 * max(0.0, wCos);
+        }
+      }
+    }
+
+    float wakeEnergy = clamp(
+      max(shearTurb, trailTurb * 0.76 * (1.0 - 0.65 * leeCavity)) + splashFoam,
+      0.0,
+      0.88
+    );
+    leeCavity *= depthMask;
+    return vec4(hSum * depthMask, slopeSum * depthMask, wakeEnergy * depthMask);
+  }
 `
 const vertexShader=shared+`
   #include <common>
@@ -280,8 +514,11 @@ const vertexShader=shared+`
     float crossWind=dot(p,uWindDir)*9.-uTime*5.1+q.g*5.;
     float rise=.009*sin(along)+.004*cos(p.y*8.5-channel.x*2.8-uTime*3.3)
               +vWind*.007*sin(crossWind);
+    float depthMask=smoothstep(0.,.20,channel.y);
+    float dummyDist,dummyCav;
+    vec4 wake=evalCharacterWake(p,depthMask,q-.5,dummyDist,dummyCav);
     vWater=position;
-    vWater.y=rise*smoothstep(0.,.24,channel.y);
+    vWater.y=rise*depthMask+wake.x;
     vec4 worldPosition=vec4(vWater,1.);
     vec4 mvPosition=viewMatrix*worldPosition;
     gl_Position=projectionMatrix*mvPosition;
@@ -308,15 +545,28 @@ const fragmentShader=shared+`
     vec2 fieldUV=vec2(vChannel.x/${(2*halfStrip).toFixed(3)}+.5,(p.y-(${start.toFixed(1)}))/${span.toFixed(1)});
     vec2 contact=texture2D(contacts,fieldUV).rg;
 
-    // Along-stream and cross-wind layers move independently. The stream clock
-    // runs at 0.48 even in still air, as supplied by the shared wind system.
-    vec2 flow=vec2(vChannel.x,p.y-uTime*.56);
+    // Along-stream and cross-wind layers move independently, deflected around submerged legs & floating hem by dipole streamlines!
+    vec2 flowDeflect=
+      cylinderFlowDeflect(p,uLegL,uLegFlowL)+
+      cylinderFlowDeflect(p,uLegR,uLegFlowR)+
+      cylinderFlowDeflect(p,uBodyWake,uBodyFlow)*.75;
+    vec2 flow=vec2(vChannel.x+flowDeflect.x,p.y+flowDeflect.y-uTime*.56);
     vec4 swell=texture2D(ripple,flow*vec2(.116,.172));
     vec4 chop=texture2D(ripple,flow*vec2(.185,.425)+.093*swell.rg+vec2(.017,.048)*uTime);
-    vec2 breeze=vec2(dot(p,uWindDir),dot(p,vec2(-uWindDir.y,uWindDir.x)));
+    vec2 breeze=vec2(dot(p,uWindDir),dot(p,uWindDir.yx*vec2(-1.,1.)));
     vec4 gust=texture2D(ripple,breeze*vec2(.47,.125)-uOffsetB*.19+.04*chop.rg);
-    vec2 slopes=(swell.rg-.5)*vec2(.205,.245)+(chop.gr-.5)*vec2(.08,.22)
-               +(gust.rg-.5)*(.04+.22*vWind)+contact.g*(chop.ga-.5)*.37;
+    float charContactDist,leeCavity;
+    vec4 charWake=evalCharacterWake(
+      p,smoothstep(0.,.18,vChannel.y),(swell.rg-.5)+.6*(chop.rg-.5),
+      charContactDist,leeCavity
+    );
+    float totWakeTurb=max(contact.g,charWake.w*.82);
+    vec2 ambientSlopes=(swell.rg-.5)*vec2(.205,.245)+(chop.gr-.5)*vec2(.08,.22)
+               +(gust.rg-.5)*(.04+.22*vWind);
+    // Calm the ambient high-frequency chop inside the sheltered leeward recirculation cavity,
+    // while adding turbulent eddy chop along the separated shear layers!
+    vec2 slopes=ambientSlopes*(1.-.42*leeCavity)+totWakeTurb*(chop.ga-.5)*.37
+               -charWake.yz*1.12;
     vec3 N=normalize(vec3(slopes.x,1.,slopes.y));
     vec3 R=reflect(-eye,N);
     float fresnel=pow(1.-clamp(dot(eye,N),0.,1.),3.4);
@@ -336,15 +586,15 @@ const fragmentShader=shared+`
 
     float pool=smoothstep(.16,1.05,depth+.115*(swell.r-.5));
     vec3 water=mix(vec3(.061,.64,.51),vec3(.005,.177,.254),pool);
-    water*=mix(vec3(.32,.45,.56),vec3(1.),sun)*(.92+.18*swell.g+.08*chop.r);
+    water*=mix(vec3(.32,.45,.56),vec3(1.),sun)*(.92+.18*swell.g+.08*chop.r)*(1.-.10*leeCavity);
     float coverage=mix(.12,.76,smoothstep(0.,.97,depth));
     float shine=(.045+.87*fresnel+.15*underBridge+.064*smoothstep(.61,.8,swell.r))*(.74+.26*sun);
     float alpha=coverage+shine*(1.-coverage);
     vec3 color=mix(water,reflection,shine/max(alpha,.001));
 
-    // Bright broken waterlines and staggered downstream wakes.
+    // Bright broken waterlines (including upstream/flank attached meniscus on submerged legs!) and separated wakes.
     float rock=(1.-contact.r)*.32;
-    float dist=min(nearBank,rock);
+    float dist=min(min(nearBank,rock),charContactDist);
     vec4 eddies=texture2D(ripple,flow*vec2(.79,.67)+swell.gr*.06);
     float rough=chop.g*.45+eddies.r*.55;
     float ridge=dist+.076*(rough-.5)+.061*(eddies.a-.5);
@@ -353,8 +603,11 @@ const fragmentShader=shared+`
     float second=(1.-smoothstep(.005,.013+aa,abs(ridge-.104-.038*sin(8.*p.y-uTime*3.+swell.r*6.))))*smoothstep(.48,.67,rough);
     float bubble=texture2D(ripple,flow*vec2(1.37,.85)).g;
     float wake=contact.g*smoothstep(.31,.62,chop.g*.26+eddies.g*.47+bubble*.27);
-    float foam=max(lace,second*.74)+wake*(.96+1.12*eddies.b);
-    foam+=smoothstep(.58,.76,bubble*.56+eddies.a*.44)*(1.-smoothstep(.04,.23,dist)+contact.g)*.81;
+    // Separated shear-layer & advected eddy foam uses the exact same Voronoi cellular lace (eddies.b) as native rock wakes!
+    float charTurbMask=smoothstep(.34,.66,chop.g*.27+eddies.g*.46+bubble*.27);
+    float charFoam=charWake.w*charTurbMask*(.76+.95*eddies.b)*.84;
+    float foam=max(lace,second*.74)+wake*(.96+1.12*eddies.b)+charFoam;
+    foam+=smoothstep(.58,.76,bubble*.56+eddies.a*.44)*(1.-smoothstep(.04,.23,dist)+max(contact.g,charWake.w*.62))*.81;
     foam=clamp(foam,0.,1.);
     color=mix(color,vec3(.9,1.,.91)*(.52+.48*sun),foam);
     alpha=mix(alpha,1.,foam);
@@ -377,13 +630,28 @@ const fragmentShader=shared+`
   }
 `
 
-export function createStream({scene,ground,scenery,river,width,h,obstacles,windUniforms,litter}) {
+export function createStream({scene,ground,scenery,river,width,h,obstacles,windUniforms,litter,stoneRegistry,waterUniforms}) {
   let seed=24715
   const random=()=>((seed=(Math.imul(seed,1664525)+1013904223)>>>0)/4294967296)
-  const rocks=outcrops(scene,river,width,h,obstacles,random)
+  const rocks=outcrops(scene,river,width,h,obstacles,random,stoneRegistry)
   const gravel=pebbles(scene,river,width,h,random)
+  const defaultWake={
+    uWakeTime:{value:0},
+    uActorWater:{value:new T.Vector4(999,999,0,0)},
+    uActorWaterDir:{value:new T.Vector2(0,1)},
+    uLegL:{value:new T.Vector4(999,999,0,0.095)},
+    uLegR:{value:new T.Vector4(999,999,0,0.095)},
+    uLegFlowL:{value:new T.Vector4(0,1,0.56,0.52)},
+    uLegFlowR:{value:new T.Vector4(0,1,0.56,0.52)},
+    uBodyWake:{value:new T.Vector4(999,999,0,0)},
+    uBodyFlow:{value:new T.Vector4(0,1,0.56,0.35)},
+    uStaffWater:{value:new T.Vector4(999,999,0,0)},
+    uWakeTrail:{value:Array.from({length:14},()=>new T.Vector4(999,999,0.15,0))},
+    uWavePackets:{value:Array.from({length:10},()=>new T.Vector4(0,0,-99,0))},
+  }
   const uniforms={
     ...windUniforms,
+    ...(waterUniforms||defaultWake),
     ripple:{value:rippleMap(random)},
     contacts:{value:contactMap(river,[scenery,rocks],obstacles)}
   }
@@ -415,15 +683,16 @@ export function createStream({scene,ground,scenery,river,width,h,obstacles,windU
   stream.renderOrder=-1
   stream.receiveShadow=true
   scene.add(stream)
-  return driftLeaves(scene,litter,river,width,obstacles,windUniforms,random)
+  return driftLeaves(scene,litter,river,width,obstacles,windUniforms,random,uniforms.uActorWater)
 }
 
 // Surface tracers borrow the same curled maple blade as the forest floor.
 // A fixed streamline per leaf avoids accumulating timestep error at bends.
-function driftLeaves(scene,litter,river,width,obstacles,wind,random) {
+function driftLeaves(scene,litter,river,width,obstacles,wind,random,actorWaterUniform) {
   const leaves=Array.from({length:54},(_,i)=>({
     z:start+span*(i+random())/54,side:(random()-.5)*1.41,
-    phase:random()*2*PI,speed:.39+.17*random(),scale:.52+.34*random()
+    phase:random()*2*PI,speed:.39+.17*random(),scale:.52+.34*random(),
+    pushedX:0,
   }))
   const mesh=new T.InstancedMesh(litter,new T.MeshLambertMaterial({side:T.DoubleSide}),leaves.length)
   const m=new T.Object3D(),hues=[0xffc32a,0xf47915,0xe43508,0xffa20c]
@@ -435,7 +704,10 @@ function driftLeaves(scene,litter,river,width,obstacles,wind,random) {
   const bars=obstacles.map(([x,z,r])=>({x,z,r,mid:river(z),radius:width(z)-.32}))
   return ()=>{
     const t=wind.uTime.value
-    leaves.forEach(({z,side,phase,speed,scale},i)=>{
+    const aw=actorWaterUniform?.value
+    const actorInWater=aw&&aw.z>0.015
+    leaves.forEach((lf,i)=>{
+      let {z,side,phase,speed,scale}=lf
       z=start+(z-start+t*speed)%span
       const mid=river(z)
       let dx=side*(width(z)-.32)+.091*sin(phase+t*1.3)
@@ -447,11 +719,28 @@ function driftLeaves(scene,litter,river,width,obstacles,wind,random) {
         const edge=d+(sep<0?-1:1)*(r+.17)
         dx+=(edge-dx)*smooth((r+.83-abs(z-oz))/.72)
       }
+      // Part floating maple leaves around the wading character & swirl gently behind
+      if(actorInWater){
+        const dz=z-aw.y
+        if(dz>-0.75&&dz<1.65){
+          const worldX=mid+dx
+          const sep=worldX-aw.x
+          const clearR=0.46+min(0.26,aw.w*0.07)
+          if(abs(sep)<clearR+0.35){
+            const sign=sep===0?(i%2?1:-1):(sep>0?1:-1)
+            const targetEdge=(aw.x-mid)+sign*(clearR+0.12)
+            const env=smooth((0.75+dz)/0.55)*(1-smooth((dz-0.35)/1.3))
+            lf.pushedX+=(targetEdge-dx-lf.pushedX)*0.22*env
+          }
+        }
+      }
+      lf.pushedX*=0.94
+      dx+=lf.pushedX
       const limit=width(z)-.37
       dx=max(-limit,min(dx,limit))
       const y=.009*sin(dx*.98+z*4.3-t*2.7)+.004*cos(z*8.5-dx*2.8-t*3.3)
       m.position.set(mid+dx,.012+y+.009*wind.uWind.value,z)
-      m.rotation.set(.03*sin(phase+t),phase+t*.39+.33*cos(phase+t),.03)
+      m.rotation.set(.03*sin(phase+t),phase+t*.39+.33*cos(phase+t)+lf.pushedX*.45,.03)
       m.scale.setScalar(scale)
       m.updateMatrix()
       mesh.setMatrixAt(i,m.matrix)

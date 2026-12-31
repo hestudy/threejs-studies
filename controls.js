@@ -1,11 +1,11 @@
 import * as T from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
-export function attachControls({ scene, camera, renderer, getHeight, getDeck, getLane, wind }) {
+export function attachControls({ scene, camera, renderer, getHeight, getDeck, getLane, wind, pilgrim }) {
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   const lerp = (a, b, t) => a + (b - a) * t;
 
-  // Compute walkable ground height including the wooden arched bridge deck and water surface
+  // Compute safe camera floor height including terrain, arched wooden bridge deck, and water plane
   const surfaceHeight = (x, z) => {
     let y = getHeight(x, z);
     if (x >= -11.45 && x <= -2.55 && Math.abs(z - getLane(x)) < 1.35) {
@@ -27,7 +27,7 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
   resize();
   window.addEventListener('resize', resize);
 
-  // OrbitControls setup
+  // OrbitControls setup (disabled initially because default mode is 3rd-person Pilgrim control)
   const orbit = new OrbitControls(camera, renderer.domElement);
   orbit.enableDamping = true;
   orbit.dampingFactor = 0.065;
@@ -39,33 +39,74 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
   orbit.maxDistance = 95;
   orbit.maxPolarAngle = Math.PI * 0.495;
   orbit.target.set(0, 0, 0);
-  orbit.update();
+  orbit.enabled = false;
 
-  // State
-  let mode = 'orbit'; // 'orbit' | 'walk'
+  // Modes: 'pilgrim' (3rd-person character follow) | 'orbit' (free camera orbit)
+  let mode = 'pilgrim';
+  let activePresetId = '2';
   const keys = new Set();
-  const walk = {
-    x: 3.8,
-    z: 12.2,
-    y: surfaceHeight(3.8, 12.2) + 1.82,
-    vy: 0,
-    grounded: true,
-    yaw: 0.56,
-    pitch: -0.07,
-    eyeHeight: 1.82,
+
+  let pendingJump = false;
+  let pendingCrouchToggle = false;
+
+  const initialYaw = (pilgrim ? pilgrim.yaw : -2.86) + Math.PI + 0.12;
+  const follow = {
+    yaw: initialYaw,
+    pitch: 0.21,
+    dist: 4.25,
+    targetDist: 4.25,
+    fov: 50,
+    focus: pilgrim ? pilgrim.getFocusTarget(new T.Vector3()) : new T.Vector3(5.55, 2.2, 12.2),
     dragging: false,
     lastX: 0,
     lastY: 0,
     pointerLocked: false,
   };
 
-  // Smooth camera transition
+  const computeFollowCameraPos = (
+    focusVec,
+    yaw = follow.yaw,
+    pitch = follow.pitch,
+    dist = follow.dist
+  ) => {
+    const horiz = Math.cos(pitch) * dist;
+    const ox = Math.sin(yaw) * horiz;
+    const oy = Math.sin(pitch) * dist;
+    const oz = Math.cos(yaw) * horiz;
+    const pos = new T.Vector3(focusVec.x + ox, focusVec.y + oy, focusVec.z + oz);
+
+    // Prevent terrain, hills, or bridge planks from clipping the follow camera
+    const midX = focusVec.x + ox * 0.55;
+    const midZ = focusVec.z + oz * 0.55;
+    const midFloor = surfaceHeight(midX, midZ) + 0.28;
+    const midY = focusVec.y + oy * 0.55;
+    if (midY < midFloor) {
+      pos.y += (midFloor - midY) * 1.35;
+    }
+    const endFloor = surfaceHeight(pos.x, pos.z) + 0.38;
+    if (pos.y < endFloor) {
+      pos.y = endFloor;
+    }
+    return pos;
+  };
+
+  // Place camera immediately in 3rd-person follow framing on startup
+  {
+    const startPos = computeFollowCameraPos(follow.focus);
+    camera.fov = follow.fov;
+    camera.updateProjectionMatrix();
+    camera.position.copy(startPos);
+    camera.lookAt(follow.focus);
+  }
+
+  // Smooth camera transition between modes & presets
   let transition = null;
-  const startTransition = ({ pos, target, fov, nextMode, duration = 0.65 }) => {
+  const startTransition = ({ pos, target, fov, nextMode, duration = 0.62 }) => {
     const currentTarget =
       mode === 'orbit'
         ? orbit.target.clone()
-        : camera.position.clone().add(new T.Vector3(0, 0, -8).applyQuaternion(camera.quaternion));
+        : follow.focus.clone();
+    orbit.enabled = false;
     transition = {
       startTime: performance.now(),
       durationMs: duration * 1000,
@@ -80,7 +121,12 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
   };
 
   const cancelTransition = () => {
+    if (!transition) return;
+    const next = transition.nextMode;
     transition = null;
+    if (next === 'orbit' && mode === 'orbit') {
+      orbit.enabled = true;
+    }
   };
 
   const presets = [
@@ -94,11 +140,18 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
     },
     {
       id: '2',
-      label: '田间步行',
-      mode: 'walk',
-      pos: () => new T.Vector3(3.8, surfaceHeight(3.8, 12.2) + 1.82, 12.2),
-      target: () => new T.Vector3(-0.25, surfaceHeight(-0.25, 7.65) + 1.4, 7.2),
-      fov: 58,
+      label: '旅人跟拍',
+      mode: 'pilgrim',
+      pos: () => {
+        const focus = pilgrim ? pilgrim.getFocusTarget(new T.Vector3()) : follow.focus.clone();
+        follow.yaw = (pilgrim ? pilgrim.yaw : -2.33) + Math.PI + 0.17;
+        follow.pitch = 0.22;
+        follow.dist = 4.25;
+        follow.targetDist = 4.25;
+        return computeFollowCameraPos(focus, follow.yaw, follow.pitch, follow.dist);
+      },
+      target: () => (pilgrim ? pilgrim.getFocusTarget(new T.Vector3()) : follow.focus.clone()),
+      fov: 50,
     },
     {
       id: '3',
@@ -126,36 +179,33 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
     },
   ];
 
-  // Sync walk state from current camera pose
-  const enterWalkFromCamera = (customPos, customTarget) => {
-    const p = customPos ? customPos.clone() : camera.position.clone();
-    walk.x = clamp(p.x, -34, 34);
-    walk.z = clamp(p.z, -34, 21);
-    const ground = surfaceHeight(walk.x, walk.z);
-    walk.eyeHeight = 1.82;
-    walk.y = ground + walk.eyeHeight;
-    walk.vy = 0;
-    walk.grounded = true;
-
-    const dir = new T.Vector3();
-    if (customTarget) {
-      dir.copy(customTarget).sub(new T.Vector3(walk.x, walk.y, walk.z)).normalize();
-    } else {
-      camera.getWorldDirection(dir);
-    }
-    walk.yaw = Math.atan2(-dir.x, -dir.z);
-    walk.pitch = clamp(Math.asin(clamp(dir.y, -0.95, 0.95)), -1.15, 1.15);
-  };
-
   const setMode = (nextMode, { preservePose = true, pos, target } = {}) => {
-    if (nextMode === 'walk') {
-      mode = 'walk';
+    transition = null;
+    if (nextMode === 'pilgrim') {
+      mode = 'pilgrim';
       orbit.enabled = false;
-      enterWalkFromCamera(pos, target);
-      if (preservePose) {
-        camera.fov = 58;
-        camera.updateProjectionMatrix();
+      const focus = target
+        ? target.clone()
+        : pilgrim
+          ? pilgrim.getFocusTarget(new T.Vector3())
+          : follow.focus.clone();
+      follow.focus.copy(focus);
+      if (pos) {
+        camera.position.copy(pos);
+      } else if (preservePose) {
+        const dx = camera.position.x - focus.x;
+        const dz = camera.position.z - focus.z;
+        const horizDist = Math.hypot(dx, dz);
+        if (horizDist > 0.35) {
+          follow.yaw = Math.atan2(dx, dz);
+        }
+        follow.dist = clamp(camera.position.distanceTo(focus), 2.4, 8.5);
+        follow.targetDist = follow.dist;
+        camera.position.copy(computeFollowCameraPos(focus));
       }
+      camera.fov = follow.fov;
+      camera.updateProjectionMatrix();
+      camera.lookAt(follow.focus);
     } else {
       if (document.pointerLockElement === renderer.domElement) {
         document.exitPointerLock?.();
@@ -166,16 +216,85 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
         camera.position.copy(pos);
         orbit.target.copy(target);
       } else if (preservePose) {
-        const forward = new T.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
-        orbit.target.copy(camera.position).addScaledVector(forward, 8);
-        orbit.target.y = Math.max(orbit.target.y, surfaceHeight(orbit.target.x, orbit.target.z));
+        if (pilgrim) {
+          pilgrim.getFocusTarget(orbit.target);
+        } else {
+          const forward = new T.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+          orbit.target.copy(camera.position).addScaledVector(forward, 8);
+          orbit.target.y = Math.max(orbit.target.y, surfaceHeight(orbit.target.x, orbit.target.z));
+        }
       }
       orbit.update();
     }
     updateUI();
   };
 
+  const flyToPilgrim = ({ behindCharacter = false } = {}) => {
+    const focus = pilgrim ? pilgrim.getFocusTarget(new T.Vector3()) : follow.focus.clone();
+    if (behindCharacter || !pilgrim) {
+      follow.yaw = (pilgrim ? pilgrim.yaw : -2.33) + Math.PI + 0.17;
+      follow.pitch = 0.22;
+      follow.dist = 4.25;
+      follow.targetDist = 4.25;
+    } else {
+      const dx = camera.position.x - focus.x;
+      const dz = camera.position.z - focus.z;
+      if (Math.hypot(dx, dz) > 0.6) {
+        follow.yaw = Math.atan2(dx, dz);
+      } else {
+        follow.yaw = pilgrim.yaw + Math.PI + 0.17;
+      }
+      follow.pitch = clamp(follow.pitch, 0.12, 0.48);
+      follow.dist = clamp(follow.targetDist, 3.0, 6.2);
+      follow.targetDist = follow.dist;
+    }
+    const pos = computeFollowCameraPos(focus, follow.yaw, follow.pitch, follow.dist);
+    startTransition({
+      pos,
+      target: focus,
+      fov: follow.fov,
+      nextMode: 'pilgrim',
+      duration: 0.55,
+    });
+    activePresetId = '2';
+    updateUI();
+  };
+
+  const resetToSpawn = () => {
+    if (document.pointerLockElement === renderer.domElement && mode !== 'pilgrim') {
+      document.exitPointerLock?.();
+    }
+    pilgrim?.resetToSpawn();
+    pendingJump = false;
+    pendingCrouchToggle = false;
+    const focus = pilgrim ? pilgrim.getFocusTarget(new T.Vector3()) : new T.Vector3(3.8, 2.2, 12.2);
+    follow.yaw = (pilgrim ? pilgrim.yaw : -2.33) + Math.PI + 0.17;
+    follow.pitch = 0.22;
+    follow.dist = 4.25;
+    follow.targetDist = 4.25;
+    follow.focus.copy(focus);
+    const pos = computeFollowCameraPos(focus, follow.yaw, follow.pitch, follow.dist);
+
+    if (camera.position.distanceTo(pos) > 1.2) {
+      startTransition({
+        pos,
+        target: focus,
+        fov: follow.fov,
+        nextMode: 'pilgrim',
+        duration: 0.55,
+      });
+    } else {
+      setMode('pilgrim', { preservePose: false, pos, target: focus });
+    }
+    activePresetId = '2';
+    updateUI();
+  };
+
   const applyPreset = (preset) => {
+    if (preset.id === '2') {
+      flyToPilgrim({ behindCharacter: true });
+      return;
+    }
     const pos = preset.pos();
     const target = preset.target();
     if (document.pointerLockElement === renderer.domElement) {
@@ -190,8 +309,6 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
     activePresetId = preset.id;
     updateUI();
   };
-
-  let activePresetId = '1';
 
   // HUD UI
   const style = document.createElement('style');
@@ -208,7 +325,7 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
     }
     .hud-panel {
       pointer-events: auto;
-      width: 286px;
+      width: 294px;
       padding: 12px 14px;
       border-radius: 14px;
       background: rgba(28, 22, 18, 0.74);
@@ -289,18 +406,15 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
       color: inherit;
       opacity: 0.85;
     }
-    .hud-lock-row {
-      display: none;
-      margin-bottom: 8px;
-    }
-    .hud-lock-row.visible {
+    .hud-actions-row {
       display: flex;
       gap: 6px;
+      margin-bottom: 9px;
     }
-    .hud-lock-row .hud-btn {
+    .hud-actions-row .hud-btn {
       flex: 1;
-      padding: 6px 8px;
-      font-size: 11.5px;
+      padding: 6px 7px;
+      font-size: 11.2px;
     }
     .hud-wind-row {
       margin-bottom: 10px;
@@ -384,16 +498,17 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
   hudRoot.innerHTML = `
     <div class="hud-panel" id="hud-panel">
       <div class="hud-header">
-        <span class="hud-title">秋渡 · 漫游控制器</span>
-        <span class="hud-coords" id="hud-coords">0.0, 32.0, 46.0</span>
+        <span class="hud-title">秋渡 · 云灯旅人</span>
+        <span class="hud-coords" id="hud-coords">5.6, 1.0, 12.2</span>
       </div>
       <div class="hud-modes">
+        <button class="hud-btn" id="btn-mode-pilgrim">旅人操控</button>
         <button class="hud-btn" id="btn-mode-orbit">自由轨道</button>
-        <button class="hud-btn" id="btn-mode-walk">贴地步行</button>
       </div>
       <div class="hud-presets" id="hud-presets"></div>
-      <div class="hud-lock-row" id="hud-lock-row">
-        <button class="hud-btn" id="btn-pointer-lock">锁定鼠标环顾 (Esc 退出)</button>
+      <div class="hud-actions-row" id="hud-actions-row">
+        <button class="hud-btn" id="btn-pointer-lock">锁定鼠标环顾</button>
+        <button class="hud-btn" id="btn-reset-spawn">回到起点 (⇧R)</button>
       </div>
       <div class="hud-wind-row" id="hud-wind-row">
         <div class="hud-wind-head">
@@ -418,11 +533,11 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
 
   const panelEl = hudRoot.querySelector('#hud-panel');
   const coordsEl = hudRoot.querySelector('#hud-coords');
+  const btnPilgrim = hudRoot.querySelector('#btn-mode-pilgrim');
   const btnOrbit = hudRoot.querySelector('#btn-mode-orbit');
-  const btnWalk = hudRoot.querySelector('#btn-mode-walk');
   const presetsEl = hudRoot.querySelector('#hud-presets');
-  const lockRowEl = hudRoot.querySelector('#hud-lock-row');
   const btnPointerLock = hudRoot.querySelector('#btn-pointer-lock');
+  const btnResetSpawn = hudRoot.querySelector('#btn-reset-spawn');
   const windRowEl = hudRoot.querySelector('#hud-wind-row');
   const windPillsEl = hudRoot.querySelector('#hud-wind-pills');
   const btnWindRibbons = hudRoot.querySelector('#btn-wind-ribbons');
@@ -477,48 +592,49 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
 
   toggleBtn.addEventListener('click', () => setHudHidden(!hudHidden));
 
-  btnOrbit.addEventListener('click', () => {
-    cancelTransition();
-    activePresetId = null;
-    if (mode !== 'orbit') {
-      const target = camera.position
-        .clone()
-        .add(new T.Vector3(0, 0, -1).applyQuaternion(camera.quaternion).multiplyScalar(8));
-      const pos = camera.position.clone().add(new T.Vector3(0, 2.5, 4));
-      startTransition({ pos, target, fov: 42, nextMode: 'orbit', duration: 0.45 });
+  btnPilgrim.addEventListener('click', () => {
+    if (mode !== 'pilgrim') {
+      flyToPilgrim({ behindCharacter: false });
     }
-    updateUI();
   });
 
-  btnWalk.addEventListener('click', () => {
-    cancelTransition();
+  btnOrbit.addEventListener('click', () => {
     activePresetId = null;
-    if (mode !== 'walk') {
-      const tx = clamp(orbit.target.x, -32, 32);
-      const tz = clamp(orbit.target.z, -32, 20);
-      const spawn = new T.Vector3(tx, surfaceHeight(tx, tz) + 1.82, tz);
-      const lookDir = orbit.target.clone().sub(camera.position);
-      lookDir.y = 0;
-      if (lookDir.lengthSq() < 0.01) lookDir.set(0, 0, -1);
-      lookDir.normalize();
-      const target = spawn.clone().addScaledVector(lookDir, 6);
-      startTransition({ pos: spawn, target, fov: 58, nextMode: 'walk', duration: 0.55 });
+    if (mode !== 'orbit') {
+      if (document.pointerLockElement === renderer.domElement) {
+        document.exitPointerLock?.();
+      }
+      const target = pilgrim
+        ? pilgrim.getFocusTarget(new T.Vector3())
+        : follow.focus.clone();
+      const offset = camera.position.clone().sub(target);
+      if (offset.lengthSq() < 1) offset.set(0, 2.5, 4.5);
+      offset.multiplyScalar(1.35);
+      offset.y = Math.max(offset.y + 1.4, 2.2);
+      const pos = target.clone().add(offset);
+      startTransition({ pos, target, fov: 44, nextMode: 'orbit', duration: 0.48 });
     }
     updateUI();
   });
 
   btnPointerLock.addEventListener('click', () => {
-    if (mode === 'walk') {
-      renderer.domElement.requestPointerLock?.();
+    if (mode !== 'pilgrim') {
+      flyToPilgrim({ behindCharacter: false });
     }
+    renderer.domElement.requestPointerLock?.();
+  });
+
+  btnResetSpawn.addEventListener('click', () => {
+    resetToSpawn();
   });
 
   const updateUI = () => {
-    btnOrbit.classList.toggle('active', mode === 'orbit');
-    btnWalk.classList.toggle('active', mode === 'walk');
-    lockRowEl.classList.toggle('visible', mode === 'walk');
-    crosshair.classList.toggle('visible', mode === 'walk' && walk.pointerLocked);
-    btnPointerLock.textContent = walk.pointerLocked ? '已锁定鼠标 (按 Esc 释放)' : '锁定鼠标环顾 (FPS)';
+    const effectiveMode = transition ? transition.nextMode : mode;
+    btnPilgrim.classList.toggle('active', effectiveMode === 'pilgrim');
+    btnOrbit.classList.toggle('active', effectiveMode === 'orbit');
+    btnPointerLock.style.display = effectiveMode === 'pilgrim' ? '' : 'none';
+    crosshair.classList.toggle('visible', effectiveMode === 'pilgrim' && follow.pointerLocked);
+    btnPointerLock.textContent = follow.pointerLocked ? '已锁定鼠标 (Esc)' : '锁定鼠标环顾';
     for (const [id, b] of presetButtons.entries()) {
       b.classList.toggle('active', activePresetId === id);
     }
@@ -528,14 +644,15 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
       btnWindRibbons.classList.toggle('active', ribOn);
       btnWindRibbons.textContent = ribOn ? '风丝: 开' : '风丝: 关';
     }
-    if (mode === 'orbit') {
+    if (effectiveMode === 'orbit') {
       tipsEl.innerHTML =
         '<b>左键拖拽</b> 旋转 · <b>右键拖拽</b> 平移 · <b>滚轮</b> 缩放<br>' +
-        '<b>WASD / 方向键</b> 漫游 · <b>Q/E</b> 升降 · <b>Shift</b> 加速 · <b>R</b> 重置';
+        '<b>WASD / Q E</b> 漫游升降 · <b>F / 2</b> 飞回旅人操控 · <b>⇧R</b> 回到起点';
     } else {
       tipsEl.innerHTML =
-        '<b>WASD / 方向键</b> 贴地行走（可上木桥）· <b>Shift</b> 奔跑<br>' +
-        '<b>鼠标拖拽</b> 或 <b>FPS 锁定</b> 环顾 · <b>Space</b> 跳跃 · <b>C</b> 蹲下看稻穗';
+        '<b>WASD / 方向键</b> 移动（压稻浪 · 涉溪登石 · 过木桥）· <b>Shift</b> 奔跑<br>' +
+        '<b>Space</b> 跳跃 · <b>C</b> 切换蹲姿看稻穗 · <b>拖拽 / 滚轮</b> 环绕缩放<br>' +
+        '<b>F</b> 切自由轨道 · <b>R</b> 鸟瞰全景 · <b>⇧R</b> 回到起点';
     }
   };
   updateUI();
@@ -545,62 +662,84 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
   canvas.style.cursor = 'grab';
 
   orbit.addEventListener('start', () => {
-    cancelTransition();
-    activePresetId = null;
-    updateUI();
+    if (mode === 'orbit') {
+      cancelTransition();
+      activePresetId = null;
+      updateUI();
+    }
   });
 
   canvas.addEventListener('pointerdown', (e) => {
-    if (mode !== 'walk') {
+    if (mode !== 'pilgrim') {
       canvas.style.cursor = 'grabbing';
       return;
     }
-    if (e.button === 0 && !walk.pointerLocked) {
-      cancelTransition();
-      walk.dragging = true;
-      walk.lastX = e.clientX;
-      walk.lastY = e.clientY;
+    if (e.button === 0 && !follow.pointerLocked) {
+      if (transition && transition.nextMode === 'pilgrim') {
+        setMode('pilgrim', {
+          preservePose: false,
+          pos: transition.toPos,
+          target: transition.toTarget,
+        });
+      }
+      follow.dragging = true;
+      follow.lastX = e.clientX;
+      follow.lastY = e.clientY;
       canvas.setPointerCapture?.(e.pointerId);
       canvas.style.cursor = 'grabbing';
     }
   });
 
   window.addEventListener('pointermove', (e) => {
-    if (mode !== 'walk') return;
-    if (walk.pointerLocked) {
-      walk.yaw -= e.movementX * 0.0023;
-      walk.pitch = clamp(walk.pitch - e.movementY * 0.0023, -1.2, 1.2);
-    } else if (walk.dragging) {
-      const dx = e.clientX - walk.lastX;
-      const dy = e.clientY - walk.lastY;
-      walk.lastX = e.clientX;
-      walk.lastY = e.clientY;
-      walk.yaw -= dx * 0.0042;
-      walk.pitch = clamp(walk.pitch - dy * 0.0042, -1.2, 1.2);
+    if (mode !== 'pilgrim') return;
+    if (follow.pointerLocked) {
+      follow.yaw -= e.movementX * 0.0025;
+      follow.pitch = clamp(follow.pitch + e.movementY * 0.0022, -0.16, 1.18);
+    } else if (follow.dragging) {
+      const dx = e.clientX - follow.lastX;
+      const dy = e.clientY - follow.lastY;
+      follow.lastX = e.clientX;
+      follow.lastY = e.clientY;
+      follow.yaw -= dx * 0.0045;
+      follow.pitch = clamp(follow.pitch + dy * 0.0038, -0.16, 1.18);
     }
   });
 
   window.addEventListener('pointerup', (e) => {
-    walk.dragging = false;
+    follow.dragging = false;
     if (canvas.hasPointerCapture?.(e.pointerId)) {
       canvas.releasePointerCapture(e.pointerId);
     }
-    canvas.style.cursor = mode === 'walk' && walk.pointerLocked ? 'none' : 'grab';
+    canvas.style.cursor = mode === 'pilgrim' && follow.pointerLocked ? 'none' : 'grab';
   });
 
-  canvas.addEventListener('wheel', (e) => {
-    if (mode === 'walk') {
-      e.preventDefault();
-      camera.fov = clamp(camera.fov + Math.sign(e.deltaY) * 2.5, 32, 78);
-      camera.updateProjectionMatrix();
-    }
-  }, { passive: false });
+  canvas.addEventListener(
+    'wheel',
+    (e) => {
+      if (mode === 'pilgrim') {
+        e.preventDefault();
+        follow.targetDist = clamp(follow.targetDist + Math.sign(e.deltaY) * 0.55, 2.2, 9.5);
+      }
+    },
+    { passive: false }
+  );
 
   document.addEventListener('pointerlockchange', () => {
-    walk.pointerLocked = document.pointerLockElement === canvas;
-    canvas.style.cursor = walk.pointerLocked ? 'none' : 'grab';
+    follow.pointerLocked = document.pointerLockElement === canvas;
+    canvas.style.cursor = follow.pointerLocked ? 'none' : 'grab';
     updateUI();
   });
+
+  const moveKeyCodes = new Set([
+    'KeyW',
+    'KeyA',
+    'KeyS',
+    'KeyD',
+    'ArrowUp',
+    'ArrowDown',
+    'ArrowLeft',
+    'ArrowRight',
+  ]);
 
   window.addEventListener('keydown', (e) => {
     if (e.target && ['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
@@ -615,11 +754,16 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
         return;
       }
       if (code === 'KeyR') {
-        applyPreset(presets[0]);
+        if (e.shiftKey) {
+          resetToSpawn();
+        } else {
+          applyPreset(presets[0]);
+        }
         return;
       }
       if (code === 'KeyF') {
-        if (mode === 'orbit') btnWalk.click();
+        const current = transition ? transition.nextMode : mode;
+        if (current === 'orbit') flyToPilgrim({ behindCharacter: false });
         else btnOrbit.click();
         return;
       }
@@ -634,27 +778,48 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
         applyPreset(preset);
         return;
       }
-      if (code === 'Space' && mode === 'walk' && walk.grounded) {
-        walk.vy = 6.2;
-        walk.grounded = false;
+      if (code === 'Space' && (mode === 'pilgrim' || transition?.nextMode === 'pilgrim')) {
+        if (transition?.nextMode === 'pilgrim') {
+          setMode('pilgrim', {
+            preservePose: false,
+            pos: transition.toPos,
+            target: transition.toTarget,
+          });
+        }
+        pendingJump = true;
+      }
+      if (code === 'KeyC' && (mode === 'pilgrim' || transition?.nextMode === 'pilgrim')) {
+        if (transition?.nextMode === 'pilgrim') {
+          setMode('pilgrim', {
+            preservePose: false,
+            pos: transition.toPos,
+            target: transition.toTarget,
+          });
+        }
+        pendingCrouchToggle = true;
       }
     }
 
     keys.add(code);
-    if (
-      [
-        'KeyW',
-        'KeyA',
-        'KeyS',
-        'KeyD',
-        'KeyQ',
-        'KeyE',
-        'ArrowUp',
-        'ArrowDown',
-        'ArrowLeft',
-        'ArrowRight',
-      ].includes(code)
-    ) {
+
+    if (moveKeyCodes.has(code)) {
+      if (transition) {
+        if (transition.nextMode === 'pilgrim') {
+          setMode('pilgrim', {
+            preservePose: false,
+            pos: transition.toPos,
+            target: transition.toTarget,
+          });
+        } else {
+          cancelTransition();
+          activePresetId = null;
+          updateUI();
+        }
+      } else if (mode === 'orbit') {
+        activePresetId = null;
+        updateUI();
+      }
+    } else if ((code === 'KeyQ' || code === 'KeyE') && mode === 'orbit') {
       cancelTransition();
       activePresetId = null;
       updateUI();
@@ -667,7 +832,7 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
 
   window.addEventListener('blur', () => {
     keys.clear();
-    walk.dragging = false;
+    follow.dragging = false;
   });
 
   // Reusable vectors
@@ -675,7 +840,7 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
   const right = new T.Vector3();
   const move = new T.Vector3();
   const upVec = new T.Vector3(0, 1, 0);
-  const euler = new T.Euler(0, 0, 0, 'YXZ');
+  const desiredFocus = new T.Vector3();
 
   let lastTime = performance.now();
   let hudTick = 0;
@@ -685,7 +850,63 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
     const dt = Math.min((now - lastTime) / 1000, 0.05);
     lastTime = now;
 
+    // 1. Advance global autumn wind system first so Pilgrim samples live gusts
+    wind?.update(dt);
+
+    // 2. Build Pilgrim input when in 3rd-person control mode; otherwise idle gracefully
+    let pilgrimInput = null;
+    if (!transition && mode === 'pilgrim') {
+      const sinY = Math.sin(follow.yaw);
+      const cosY = Math.cos(follow.yaw);
+      let mx = 0;
+      let mz = 0;
+      // Camera looks along (-sinY, -cosY); right vector is (+cosY, -sinY)
+      if (keys.has('KeyW') || keys.has('ArrowUp')) {
+        mx -= sinY;
+        mz -= cosY;
+      }
+      if (keys.has('KeyS') || keys.has('ArrowDown')) {
+        mx += sinY;
+        mz += cosY;
+      }
+      if (keys.has('KeyD') || keys.has('ArrowRight')) {
+        mx += cosY;
+        mz -= sinY;
+      }
+      if (keys.has('KeyA') || keys.has('ArrowLeft')) {
+        mx -= cosY;
+        mz += sinY;
+      }
+      const len = Math.hypot(mx, mz);
+      if (len > 0) {
+        mx /= len;
+        mz /= len;
+      }
+      pilgrimInput = {
+        moveX: mx,
+        moveZ: mz,
+        sprint: keys.has('ShiftLeft') || keys.has('ShiftRight'),
+        jump: pendingJump,
+        toggleCrouch: pendingCrouchToggle,
+      };
+      pendingJump = false;
+      pendingCrouchToggle = false;
+    } else {
+      pendingJump = false;
+      pendingCrouchToggle = false;
+    }
+
+    pilgrim?.update(dt, pilgrimInput);
+
+    // 3. Update active camera controller
     if (transition) {
+      if (transition.nextMode === 'pilgrim' && pilgrim) {
+        // Keep destination locked to live breathing/settling Pilgrim focus
+        pilgrim.getFocusTarget(transition.toTarget);
+        transition.toPos.copy(
+          computeFollowCameraPos(transition.toTarget, follow.yaw, follow.pitch, follow.dist)
+        );
+      }
       const progress = Math.min(1, (now - transition.startTime) / transition.durationMs);
       const ease = 1 - Math.pow(1 - progress, 3);
       camera.position.lerpVectors(transition.fromPos, transition.toPos, ease);
@@ -740,76 +961,45 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
         camera.position.y = minCamY;
       }
     } else {
-      // Walk mode
-      const sprint = keys.has('ShiftLeft') || keys.has('ShiftRight') ? 2.15 : 1;
-      const crouching = keys.has('KeyC');
-      const targetEye = crouching ? 1.02 : 1.82;
-      walk.eyeHeight = lerp(walk.eyeHeight, targetEye, clamp(dt * 12, 0, 1));
-
-      const baseSpeed = crouching ? 3.0 : 5.4;
-      const speed = baseSpeed * sprint * dt;
-
-      const sinY = Math.sin(walk.yaw);
-      const cosY = Math.cos(walk.yaw);
-      let mx = 0;
-      let mz = 0;
-      if (keys.has('KeyW') || keys.has('ArrowUp')) {
-        mx -= sinY;
-        mz -= cosY;
-      }
-      if (keys.has('KeyS') || keys.has('ArrowDown')) {
-        mx += sinY;
-        mz += cosY;
-      }
-      if (keys.has('KeyD') || keys.has('ArrowRight')) {
-        mx += cosY;
-        mz -= sinY;
-      }
-      if (keys.has('KeyA') || keys.has('ArrowLeft')) {
-        mx -= cosY;
-        mz += sinY;
-      }
-      const len = Math.hypot(mx, mz);
-      if (len > 0) {
-        walk.x = clamp(walk.x + (mx / len) * speed, -34, 34);
-        walk.z = clamp(walk.z + (mz / len) * speed, -34, 21);
-      }
-
-      const ground = surfaceHeight(walk.x, walk.z);
-      const minY = ground + walk.eyeHeight;
-      if (!walk.grounded) {
-        walk.vy -= 16.5 * dt;
-        walk.y += walk.vy * dt;
-        if (walk.y <= minY) {
-          walk.y = minY;
-          walk.vy = 0;
-          walk.grounded = true;
-        }
+      // 3rd-person Pilgrim follow camera
+      follow.dist = lerp(follow.dist, follow.targetDist, clamp(dt * 10, 0, 1));
+      if (pilgrim) {
+        pilgrim.getFocusTarget(desiredFocus);
       } else {
-        walk.y = lerp(walk.y, minY, clamp(dt * 14, 0, 1));
+        desiredFocus.copy(follow.focus);
       }
+      follow.focus.lerp(desiredFocus, clamp(dt * 14, 0, 1));
 
-      // Subtle walking head-bob while moving on ground
-      const bob =
-        len > 0 && walk.grounded ? Math.sin(now * (sprint > 1 ? 0.015 : 0.01)) * 0.045 : 0;
-      camera.position.set(walk.x, walk.y + bob, walk.z);
-      euler.set(walk.pitch, walk.yaw, 0, 'YXZ');
-      camera.quaternion.setFromEuler(euler);
+      const targetCamPos = computeFollowCameraPos(
+        follow.focus,
+        follow.yaw,
+        follow.pitch,
+        follow.dist
+      );
+      camera.position.lerp(targetCamPos, clamp(dt * 16, 0, 1));
+      const safeFloor = surfaceHeight(camera.position.x, camera.position.z) + 0.36;
+      if (camera.position.y < safeFloor) {
+        camera.position.y = safeFloor;
+      }
+      camera.lookAt(follow.focus);
     }
 
-    wind?.update(dt);
     renderer.render(scene, camera);
 
     hudTick += dt;
     if (hudTick > 0.12) {
       hudTick = 0;
-      coordsEl.textContent = `${camera.position.x.toFixed(1)}, ${camera.position.y.toFixed(1)}, ${camera.position.z.toFixed(1)}`;
+      if (mode === 'pilgrim' && pilgrim) {
+        coordsEl.textContent = `${pilgrim.x.toFixed(1)}, ${pilgrim.y.toFixed(1)}, ${pilgrim.z.toFixed(1)}`;
+      } else {
+        coordsEl.textContent = `${camera.position.x.toFixed(1)}, ${camera.position.y.toFixed(1)}, ${camera.position.z.toFixed(1)}`;
+      }
     }
   };
 
   requestAnimationFrame(animate);
 
-  // Expose debug hook for automated checks or console inspection
+  // Expose debug & automation hook
   window.sceneControls = {
     applyPreset: (id) => {
       const p = presets.find((item) => item.id === String(id));
@@ -817,8 +1007,11 @@ export function attachControls({ scene, camera, renderer, getHeight, getDeck, ge
     },
     setMode,
     getMode: () => mode,
+    resetToSpawn,
     camera,
     orbit,
+    follow,
     wind,
+    pilgrim,
   };
 }
