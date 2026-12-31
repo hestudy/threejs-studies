@@ -328,10 +328,14 @@ function articulation(j,tread,grip){
       const {hip,id,s,offset,target}=leg
       leg.pitch=p['foot'+id];leg.bend=p['toe'+id]
       offset.copy(hip.position).applyQuaternion(body)
-      target.set(s*p.width+(s>0?p.stepX:0),support(tread,leg.pitch,leg.bend)+p['h'+id],p['z'+id])
+      target.set(
+        s*p.width+(s>0?p.stepX:0)+(p['stepX'+id]||0),
+        support(tread,leg.pitch,leg.bend)+p['h'+id],
+        p['z'+id]
+      )
       const dx=p.x+offset.x-target.x,dz=p.z+offset.z-target.z
       // Limit reach at the pelvis, never lengthen a leg or lift a planted foot.
-      pelvis.y=Math.min(pelvis.y,target.y-offset.y+Math.sqrt((thigh+shin-1.6)**2-dx*dx-dz*dz))
+      pelvis.y=Math.min(pelvis.y,target.y-offset.y+Math.sqrt(Math.max(0,(thigh+shin-1.6)**2-dx*dx-dz*dz)))
     }
     for(const {hip,id,s,offset,target,pitch,bend} of targets){
       const track=s*p['track'+id]

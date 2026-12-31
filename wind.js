@@ -141,7 +141,13 @@ export function createWindSystem({ scene, getHeight, windUniforms, scarf }) {
   const leafCount = 320;
   const leafGeom = mapleLeaf();
 
-  const leafMat = new T.MeshLambertMaterial({ side: T.DoubleSide });
+  const leafMat = new T.MeshLambertMaterial({
+    side: T.DoubleSide,
+    stencilWrite: true,
+    stencilRef: 0,
+    stencilFunc: T.AlwaysStencilFunc,
+    stencilZPass: T.ReplaceStencilOp,
+  });
   const leafInst = new T.InstancedMesh(leafGeom, leafMat, leafCount);
   leafInst.frustumCulled = false;
 

@@ -169,7 +169,7 @@ function batch(scene, material, flexing=false) {
   return {vertex,tri,quad,finish, count:()=>p.length/3}
 }
 
-export function plantTrees({scene,bark,foliage,trees,pines,h}) {
+export function plantTrees({scene,bark,foliage,trees,pines,h,applyOcclusion}) {
   let seed = 17371
   function random(a,b) {
     seed=(Math.imul(seed,1664525)+1013904223)>>>0
@@ -185,6 +185,11 @@ export function plantTrees({scene,bark,foliage,trees,pines,h}) {
   foliage.alphaToCoverage=true
   const barkMat=bark.clone()
   barkMat.map=barkGrain()
+  if(applyOcclusion){
+    applyOcclusion(foliage,'foliage')
+    applyOcclusion(fringeMat,'fringe')
+    applyOcclusion(barkMat,'bark')
+  }
   const wood=batch(scene,barkMat)
   let leaves=batch(scene,foliage,true)
 

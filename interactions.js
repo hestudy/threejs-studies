@@ -475,7 +475,13 @@ export function createRiceInteraction({ scene, getHeight, road, bank, wind }) {
   const rr = (a, b) => a + (b - a) * rand();
   const huskGeo = new T.ConeGeometry(0.014, 0.055, 4);
   huskGeo.rotateX(Math.PI * 0.5);
-  const huskMat = new T.MeshLambertMaterial({ side: T.DoubleSide });
+  const huskMat = new T.MeshLambertMaterial({
+    side: T.DoubleSide,
+    stencilWrite: true,
+    stencilRef: 0,
+    stencilFunc: T.AlwaysStencilFunc,
+    stencilZPass: T.ReplaceStencilOp,
+  });
   const huskMesh = new T.InstancedMesh(huskGeo, huskMat, HUSK_COUNT);
   huskMesh.frustumCulled = false;
 

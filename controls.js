@@ -12,9 +12,20 @@ export function attachControls({
   getLane,
   wind,
   pilgrim,
+  colliders = null,
+  occlusionUniforms = null,
 }) {
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   const lerp = (a, b, t) => a + (b - a) * t;
+  const shortestAngleDelta = (from, to) => {
+    let d = ((to - from + Math.PI) % (Math.PI * 2)) - Math.PI;
+    if (d < -Math.PI) d += Math.PI * 2;
+    return d;
+  };
+  const smooth01FromRange = (v, lo, hi) => {
+    const t = clamp((v - lo) / Math.max(1e-5, hi - lo), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
 
   const rootEl = stageRoot || document.getElementById('stage-root') || document.body;
   const safeProbeEl = document.getElementById('safe-area-probe');
@@ -92,6 +103,7 @@ export function attachControls({
   let pendingJump = false;
   let pendingCrouchToggle = false;
   let pendingSwing = false;
+  let mouseSwingHeld = false;
 
   const syncOrbitEnabled = () => {
     orbit.enabled = mode === 'orbit' && !transition && viewState.rotDeg === 0;
@@ -202,13 +214,130 @@ export function attachControls({
     yaw: initialYaw,
     pitch: 0.21,
     dist: 4.25,
+    userDist: 4.25,
     targetDist: 4.25,
     fov: 50,
     focus: pilgrim ? pilgrim.getFocusTarget(new T.Vector3()) : new T.Vector3(5.55, 2.2, 12.2),
     dragging: false,
+    dragButton: -1,
     lastX: 0,
     lastY: 0,
     pointerLocked: false,
+    recenter: null,
+  };
+
+  // Analytical ray-vs-convex-polyhedron intersection for farmhouse walls & pitched gable roofs
+  const intersectHalfSpaces = (ox, oy, oz, dx, dy, dz, planes, maxT) => {
+    let tMin = 0;
+    let tMax = maxT;
+    for (let i = 0; i < planes.length; i++) {
+      const [nx, ny, nz, d] = planes[i]; // inside half-space: n·P <= d
+      const num = d - (nx * ox + ny * oy + nz * oz);
+      const den = nx * dx + ny * dy + nz * dz;
+      if (Math.abs(den) < 1e-6) {
+        if (num < 0) return null;
+      } else {
+        const t = num / den;
+        if (den > 0) {
+          if (t < tMax) tMax = t;
+        } else if (t > tMin) {
+          tMin = t;
+        }
+        if (tMin > tMax) return null;
+      }
+    }
+    return tMax >= 0 && tMin <= maxT ? Math.max(0, tMin) : null;
+  };
+
+  // Pure-distance spring-arm collision against hard obstacles ONLY (farmhouse 3D volumes & steep rising slopes).
+  // Trees, foliage, fences and rice never pull the camera in.
+  const computeHardObstacleMaxDist = (focusVec, yaw, pitch, desiredDist) => {
+    const horiz = Math.cos(pitch);
+    const dirX = Math.sin(yaw) * horiz;
+    const dirY = Math.sin(pitch);
+    const dirZ = Math.cos(yaw) * horiz;
+    let bestDist = desiredDist;
+
+    // 1. Solid farmhouse walls & overhanging pitched roofs
+    const houses = colliders?.houses;
+    if (houses && houses.length > 0) {
+      const pad = 0.26;
+      for (let i = 0; i < houses.length; i++) {
+        const hs = houses[i];
+        const S = hs.scale;
+        const cs = Math.cos(hs.angle);
+        const sn = Math.sin(hs.angle);
+        const relX = focusVec.x - hs.x;
+        const relZ = focusVec.z - hs.z;
+        const ox = relX * cs - relZ * sn;
+        const oz = relX * sn + relZ * cs;
+        const oy = focusVec.y - hs.y;
+
+        const ldx = dirX * cs - dirZ * sn;
+        const ldz = dirX * sn + dirZ * cs;
+        const ldy = dirY;
+
+        // Quick bounding-sphere reject
+        const boundR = 6.8 * S + pad;
+        const proj = -(ox * ldx + oy * ldy + oz * ldz);
+        const cLenSq = ox * ox + oy * oy + oz * oz;
+        if (cLenSq - proj * proj > boundR * boundR) continue;
+
+        const wallPlanes = [
+          [1, 0, 0, 2.43 * S + pad],
+          [-1, 0, 0, 2.43 * S + pad],
+          [0, 0, 1, 2.88 * S + pad],
+          [0, 0, -1, 2.88 * S + pad],
+          [0, 1, 0, hs.wallMaxY * S + pad],
+          [0, -1, 0, -hs.wallMinY * S],
+        ];
+        const tWall = intersectHalfSpaces(ox, oy, oz, ldx, ldy, ldz, wallPlanes, bestDist);
+        if (tWall !== null && tWall < bestDist) {
+          bestDist = Math.max(0.55, tWall);
+        }
+
+        const slope = hs.roofSlope || 0.96;
+        const slopeNorm = Math.hypot(slope, 1);
+        const roofPlanes = [
+          [1, 0, 0, 3.08 * S + pad],
+          [-1, 0, 0, 3.08 * S + pad],
+          [0, 0, 1, 3.36 * S + pad],
+          [0, 0, -1, 3.36 * S + pad],
+          [0, -1, 0, -(hs.roofMinY * S - 0.14)],
+          [slope, 1, 0, hs.roofRidgeY * S + pad * slopeNorm],
+          [-slope, 1, 0, hs.roofRidgeY * S + pad * slopeNorm],
+        ];
+        const tRoof = intersectHalfSpaces(ox, oy, oz, ldx, ldy, ldz, roofPlanes, bestDist);
+        if (tRoof !== null && tRoof < bestDist) {
+          bestDist = Math.max(0.55, tRoof);
+        }
+      }
+    }
+
+    // 2. Steep rising hillsides / embankments where the camera body itself would bury into the slope.
+    // Intervening rolling hill crests (where camera endpoint remains safely in open air) stay steady
+    // and reveal Pilgrim via the stencil-masked warm-gold Fresnel rim silhouette.
+    const baseFloor = surfaceHeight(focusVec.x, focusVec.z);
+    const endX = focusVec.x + dirX * bestDist;
+    const endY = focusVec.y + dirY * bestDist;
+    const endZ = focusVec.z + dirZ * bestDist;
+    const endSurf = surfaceHeight(endX, endZ);
+    if (endSurf - baseFloor > 0.34 && endY < endSurf + 0.36) {
+      let lo = 0.62;
+      let hi = bestDist;
+      for (let b = 0; b < 8; b++) {
+        const mid = (lo + hi) * 0.5;
+        const mx = focusVec.x + dirX * mid;
+        const my = focusVec.y + dirY * mid;
+        const mz = focusVec.z + dirZ * mid;
+        const mSurf = surfaceHeight(mx, mz);
+        if (mSurf - baseFloor > 0.34 && my < mSurf + 0.36) hi = mid;
+        else lo = mid;
+      }
+      bestDist = Math.max(0.62, lo);
+    }
+
+    return bestDist;
   };
 
   const computeFollowCameraPos = (
@@ -223,15 +352,8 @@ export function attachControls({
     const oz = Math.cos(yaw) * horiz;
     const pos = new T.Vector3(focusVec.x + ox, focusVec.y + oy, focusVec.z + oz);
 
-    // Prevent terrain, hills, or bridge planks from clipping the follow camera
-    const midX = focusVec.x + ox * 0.55;
-    const midZ = focusVec.z + oz * 0.55;
-    const midFloor = surfaceHeight(midX, midZ) + 0.28;
-    const midY = focusVec.y + oy * 0.55;
-    if (midY < midFloor) {
-      pos.y += (midFloor - midY) * 1.35;
-    }
-    const endFloor = surfaceHeight(pos.x, pos.z) + 0.38;
+    // Prevent terrain or bridge planks at the camera's own position from clipping the lens
+    const endFloor = surfaceHeight(pos.x, pos.z) + 0.36;
     if (pos.y < endFloor) {
       pos.y = endFloor;
     }
@@ -262,7 +384,8 @@ export function attachControls({
     { passive: false }
   );
   rootEl.addEventListener('contextmenu', (e) => {
-    if (viewState.isTouchLayout) {
+    const effectiveMode = transition ? transition.nextMode : mode;
+    if (viewState.isTouchLayout || effectiveMode === 'pilgrim' || effectiveMode === 'orbit') {
       e.preventDefault();
     }
   });
@@ -311,7 +434,9 @@ export function attachControls({
         follow.yaw = (pilgrim ? pilgrim.yaw : -2.33) + Math.PI + 0.17;
         follow.pitch = 0.22;
         follow.dist = 4.25;
+        follow.userDist = 4.25;
         follow.targetDist = 4.25;
+        follow.recenter = null;
         return computeFollowCameraPos(focus, follow.yaw, follow.pitch, follow.dist);
       },
       target: () => (pilgrim ? pilgrim.getFocusTarget(new T.Vector3()) : follow.focus.clone()),
@@ -879,8 +1004,7 @@ export function attachControls({
       </div>
       <div class="hud-presets" id="hud-presets"></div>
       <div class="hud-actions-row" id="hud-actions-row">
-        <button class="hud-btn" id="btn-swing-staff" title="连按或长按出招 · 横扫 → 竖劈 → 跳劈">挥棍<span class="hud-kbd" style="margin-left:4px;margin-right:0">J</span></button>
-        <button class="hud-btn" id="btn-pointer-lock">锁定环顾</button>
+        <button class="hud-btn" id="btn-swing-staff" title="左键 / J 连按或长按出招 · 横扫 → 竖劈 → 跳劈">挥棍<span class="hud-kbd" style="margin-left:4px;margin-right:0">左键/J</span></button>
         <button class="hud-btn" id="btn-reset-spawn">起点<span class="hud-kbd" style="margin-left:4px;margin-right:0">⇧R</span></button>
       </div>
       <div class="hud-wind-row" id="hud-wind-row">
@@ -963,7 +1087,6 @@ export function attachControls({
   const btnOrbit = hudRoot.querySelector('#btn-mode-orbit');
   const presetsEl = hudRoot.querySelector('#hud-presets');
   const btnSwingStaff = hudRoot.querySelector('#btn-swing-staff');
-  const btnPointerLock = hudRoot.querySelector('#btn-pointer-lock');
   const btnResetSpawn = hudRoot.querySelector('#btn-reset-spawn');
   const windRowEl = hudRoot.querySelector('#hud-wind-row');
   const windPillsEl = hudRoot.querySelector('#hud-wind-pills');
@@ -1106,6 +1229,8 @@ export function attachControls({
     orbitVelTheta = 0;
     orbitVelPhi = 0;
     follow.dragging = false;
+    follow.dragButton = -1;
+    mouseSwingHeld = false;
     btnTouchSwing.classList.remove('pressed');
     btnTouchJump.classList.remove('pressed');
     btnTouchCrouch.classList.remove('pressed');
@@ -1133,7 +1258,9 @@ export function attachControls({
           follow.yaw = Math.atan2(dx, dz);
         }
         follow.dist = clamp(camera.position.distanceTo(focus), 2.4, 8.5);
+        follow.userDist = follow.dist;
         follow.targetDist = follow.dist;
+        follow.recenter = null;
         camera.position.copy(computeFollowCameraPos(focus));
       }
       camera.fov = follow.fov;
@@ -1160,16 +1287,19 @@ export function attachControls({
       syncOrbitEnabled();
       orbit.update();
     }
+    syncCanvasCursor?.();
     updateUI();
   };
 
   const flyToPilgrim = ({ behindCharacter = false } = {}) => {
     clearAllTouchPointers();
+    follow.recenter = null;
     const focus = pilgrim ? pilgrim.getFocusTarget(new T.Vector3()) : follow.focus.clone();
     if (behindCharacter || !pilgrim) {
       follow.yaw = (pilgrim ? pilgrim.yaw : -2.33) + Math.PI + 0.17;
       follow.pitch = 0.22;
       follow.dist = 4.25;
+      follow.userDist = 4.25;
       follow.targetDist = 4.25;
     } else {
       const dx = camera.position.x - focus.x;
@@ -1181,6 +1311,7 @@ export function attachControls({
       }
       follow.pitch = clamp(follow.pitch, 0.12, 0.48);
       follow.dist = clamp(follow.targetDist, 3.0, 6.2);
+      follow.userDist = follow.dist;
       follow.targetDist = follow.dist;
     }
     const pos = computeFollowCameraPos(focus, follow.yaw, follow.pitch, follow.dist);
@@ -1228,7 +1359,9 @@ export function attachControls({
     follow.yaw = (pilgrim ? pilgrim.yaw : -2.33) + Math.PI + 0.17;
     follow.pitch = 0.22;
     follow.dist = 4.25;
+    follow.userDist = 4.25;
     follow.targetDist = 4.25;
+    follow.recenter = null;
     follow.focus.copy(focus);
     const pos = computeFollowCameraPos(focus, follow.yaw, follow.pitch, follow.dist);
 
@@ -1355,13 +1488,6 @@ export function attachControls({
   btnSwingStaff.addEventListener('lostpointercapture', () => btnSwingStaff.classList.remove('pressed'));
   btnSwingStaff.addEventListener('click', (e) => {
     if (e.detail === 0) startSwing(); // keyboard and assistive activation
-  });
-
-  btnPointerLock.addEventListener('click', () => {
-    if (mode !== 'pilgrim') {
-      flyToPilgrim({ behindCharacter: false });
-    }
-    renderer.domElement.requestPointerLock?.();
   });
 
   btnResetSpawn.addEventListener('click', () => {
@@ -1516,10 +1642,8 @@ export function attachControls({
     mBtnPilgrim.classList.toggle('active', effectiveMode === 'pilgrim');
     mBtnOrbit.classList.toggle('active', effectiveMode === 'orbit');
 
-    // Hide desktop pointer-lock button in touch layout
-    btnPointerLock.style.display = !isTouch && effectiveMode === 'pilgrim' ? '' : 'none';
-    crosshair.classList.toggle('visible', !isTouch && effectiveMode === 'pilgrim' && follow.pointerLocked);
-    btnPointerLock.textContent = follow.pointerLocked ? '已锁定 (Esc)' : '锁定环顾';
+    // Keep center crosshair hidden to preserve clean scenic artwork in Pointer Lock
+    crosshair.classList.remove('visible');
 
     // Touch controls layer visible only in touch layout + pilgrim mode
     touchLayer.classList.toggle('visible', isTouch && effectiveMode === 'pilgrim');
@@ -1565,9 +1689,9 @@ export function attachControls({
         '<b>WASD / Q E</b> 漫游升降 · <b>F / 2</b> 飞回旅人操控 · <b>⇧R</b> 回到起点';
     } else {
       tipsEl.innerHTML =
-        '<b>WASD / 方向键</b> 移动（压稻浪 · 涉溪登石 · 过木桥）· <b>Shift</b> 奔跑<br>' +
-        '<b>J</b> 挥棍（连按或长按三段）· <b>Space</b> 跳跃 · <b>C</b> 切换蹲姿<br>' +
-        '<b>拖拽 / 滚轮</b> 环绕缩放 · <b>F</b> 切自由轨道 · <b>R</b> 鸟瞰 · <b>⇧R</b> 起点';
+        '<b>点击画面</b> 锁定鼠标转视角（未锁定时可<b>右键拖拽</b>）· <b>Alt / Esc</b> 唤出光标<br>' +
+        '<b>左键 / J</b> 挥棍（连按或长按三段）· <b>中键</b> 视角回正 · <b>滚轮</b> 缩放<br>' +
+        '<b>WASD</b> 移动 · <b>Shift</b> 奔跑 · <b>Space</b> 跳跃 · <b>C</b> 蹲姿 · <b>F</b> 自由轨道';
     }
   }
 
@@ -1623,7 +1747,26 @@ export function attachControls({
 
   // Pointer & Multi-Touch Handlers on Canvas
   const canvas = renderer.domElement;
-  canvas.style.cursor = 'grab';
+  function syncCanvasCursor() {
+    const el = renderer.domElement;
+    const effectiveMode = transition ? transition.nextMode : mode;
+    if (effectiveMode === 'pilgrim') {
+      if (follow.pointerLocked) el.style.cursor = 'none';
+      else if (follow.dragging) el.style.cursor = 'grabbing';
+      else el.style.cursor = 'default';
+    } else {
+      el.style.cursor = orbitPointers.size > 0 ? 'grabbing' : 'grab';
+    }
+  }
+  syncCanvasCursor();
+
+  // Prevent browser middle-click auto-scroll circle on canvas
+  canvas.addEventListener('mousedown', (e) => {
+    if (e.button === 1) e.preventDefault();
+  });
+  canvas.addEventListener('auxclick', (e) => {
+    if (e.button === 1) e.preventDefault();
+  });
 
   orbit.addEventListener('start', () => {
     if (mode === 'orbit') {
@@ -1756,20 +1899,53 @@ export function attachControls({
       return;
     }
 
-    // 3. Desktop Pilgrim Mouse Orbit
-    if (e.button === 0 && !follow.pointerLocked) {
-      if (transition && transition.nextMode === 'pilgrim') {
-        setMode('pilgrim', {
-          preservePose: false,
-          pos: transition.toPos,
-          target: transition.toTarget,
-        });
+    // 3. Desktop Pilgrim Mouse Control (Pointer Lock Free-Look + LMB Attack + MMB Recenter + Unlocked RMB Drag)
+    if (transition && transition.nextMode === 'pilgrim') {
+      setMode('pilgrim', {
+        preservePose: false,
+        pos: transition.toPos,
+        target: transition.toTarget,
+      });
+    }
+
+    if (e.button === 1) {
+      e.preventDefault();
+      if (pilgrim) {
+        follow.recenter = {
+          yaw: pilgrim.yaw + Math.PI,
+          pitch: 0.21,
+        };
       }
+      return;
+    }
+
+    if (follow.pointerLocked) {
+      if (e.button === 0) {
+        pendingSwing = true;
+        mouseSwingHeld = true;
+      }
+      return;
+    }
+
+    if (e.button === 0) {
+      // First click on 3D canvas enters Pointer Lock ONLY without accidentally swinging
+      const lockReq = canvas.requestPointerLock?.();
+      if (lockReq && typeof lockReq.catch === 'function') {
+        lockReq.catch(() => {});
+      }
+      return;
+    }
+
+    if (e.button === 2) {
+      // Unlocked fallback: hold Right Mouse Button to temporarily orbit camera while tweaking HUD
+      follow.recenter = null;
       follow.dragging = true;
+      follow.dragButton = 2;
       follow.lastX = pt.x;
       follow.lastY = pt.y;
+      lastManualCamMs = performance.now();
       safeCapturePointer(canvas, e.pointerId);
-      canvas.style.cursor = 'grabbing';
+      syncCanvasCursor();
     }
   });
 
@@ -1833,6 +2009,7 @@ export function attachControls({
       lastManualCamMs = performance.now();
 
       if (mode !== 'pilgrim') return;
+      follow.recenter = null;
 
       if (cameraPointers.size === 1) {
         follow.yaw -= dlx * 0.0052;
@@ -1855,20 +2032,30 @@ export function attachControls({
       return;
     }
 
-    // 4. Desktop Pilgrim pointer-lock & mouse drag
+    // 4. Desktop Pilgrim pointer-lock free-look & unlocked right-mouse drag
     if (mode !== 'pilgrim') return;
     if (follow.pointerLocked) {
       const d = toLogicalPoint(e.clientX + e.movementX, e.clientY + e.movementY);
       const base = toLogicalPoint(e.clientX, e.clientY);
-      follow.yaw -= (d.x - base.x) * 0.0025;
-      follow.pitch = clamp(follow.pitch + (d.y - base.y) * 0.0022, -0.16, 1.18);
+      const mdx = d.x - base.x;
+      const mdy = d.y - base.y;
+      if (Math.abs(mdx) > 0 || Math.abs(mdy) > 0) {
+        follow.recenter = null;
+        follow.yaw -= mdx * 0.0026;
+        follow.pitch = clamp(follow.pitch + mdy * 0.0023, -0.26, 1.18);
+        lastManualCamMs = performance.now();
+      }
     } else if (follow.dragging) {
       const dx = pt.x - follow.lastX;
       const dy = pt.y - follow.lastY;
       follow.lastX = pt.x;
       follow.lastY = pt.y;
-      follow.yaw -= dx * 0.0045;
-      follow.pitch = clamp(follow.pitch + dy * 0.0038, -0.16, 1.18);
+      if (Math.abs(dx) > 0 || Math.abs(dy) > 0) {
+        follow.recenter = null;
+        follow.yaw -= dx * 0.0045;
+        follow.pitch = clamp(follow.pitch + dy * 0.0038, -0.26, 1.18);
+        lastManualCamMs = performance.now();
+      }
     }
   });
 
@@ -1925,12 +2112,21 @@ export function attachControls({
       }
     }
 
-    follow.dragging = false;
-    canvas.style.cursor = mode === 'pilgrim' && follow.pointerLocked ? 'none' : 'grab';
+    if (e.button === 0) {
+      mouseSwingHeld = false;
+    }
+    if (follow.dragging && (follow.dragButton < 0 || e.button === follow.dragButton || isCancel)) {
+      follow.dragging = false;
+      follow.dragButton = -1;
+    }
+    syncCanvasCursor();
   };
 
   window.addEventListener('pointerup', (e) => handlePointerEnd(e, false));
   window.addEventListener('pointercancel', (e) => handlePointerEnd(e, true));
+  window.addEventListener('mouseup', (e) => {
+    if (e.button === 0) mouseSwingHeld = false;
+  });
 
   canvas.addEventListener(
     'wheel',
@@ -1950,7 +2146,10 @@ export function attachControls({
 
   document.addEventListener('pointerlockchange', () => {
     follow.pointerLocked = document.pointerLockElement === canvas;
-    canvas.style.cursor = follow.pointerLocked ? 'none' : 'grab';
+    if (!follow.pointerLocked) {
+      mouseSwingHeld = false;
+    }
+    syncCanvasCursor();
     updateUI();
   });
 
@@ -1969,6 +2168,13 @@ export function attachControls({
   window.addEventListener('keydown', (e) => {
     if (e.target && ['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
     const code = e.code;
+    if (code === 'AltLeft' || code === 'AltRight') {
+      e.preventDefault();
+      if (document.pointerLockElement === canvas) {
+        document.exitPointerLock?.();
+      }
+      return;
+    }
     if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code)) {
       e.preventDefault();
     }
@@ -2075,10 +2281,9 @@ export function attachControls({
   let hudTick = 0;
   let lastKnownCrouched = Boolean(pilgrim?.crouched);
   let lastKnownSwinging = Boolean(pilgrim?.isSwinging);
-  let swingFrame = 0;
-  let cleaveFrame = 0;
-  let chargeFrame = 0;
   let lastStage = 0;
+  let occStrength = 1;
+  const sightTarget = new T.Vector3();
   const strikeNames = ['挥棍', '横扫', '竖劈', '跳劈'];
 
   const animate = (now) => {
@@ -2131,7 +2336,12 @@ export function attachControls({
         jump: pendingJump,
         toggleCrouch: pendingCrouchToggle,
         swing: pendingSwing,
-        swingHeld: keys.has('KeyJ') || keys.has('KeyK') || btnTouchSwing.classList.contains('pressed') || btnSwingStaff.classList.contains('pressed'),
+        swingHeld:
+          keys.has('KeyJ') ||
+          keys.has('KeyK') ||
+          mouseSwingHeld ||
+          btnTouchSwing.classList.contains('pressed') ||
+          btnSwingStaff.classList.contains('pressed'),
       };
 
       // Soft horizontal camera auto-follow during single-handed touch joystick steering
@@ -2256,47 +2466,70 @@ export function attachControls({
         camera.position.y = minCamY;
       }
     } else {
-      // 3rd-person Pilgrim follow camera
-      follow.dist = lerp(follow.dist, follow.targetDist, clamp(dt * 10, 0, 1));
+      // 3rd-person Pilgrim follow camera (zero forced yaw/pitch/zoom/pan overrides during attack)
+      follow.userDist = lerp(follow.userDist, follow.targetDist, clamp(dt * 10, 0, 1));
+
+      if (follow.recenter) {
+        const dyaw = shortestAngleDelta(follow.yaw, follow.recenter.yaw);
+        const dpitch = follow.recenter.pitch - follow.pitch;
+        const step = 1 - Math.exp(-dt * 12);
+        follow.yaw += dyaw * step;
+        follow.pitch += dpitch * step;
+        if (Math.abs(dyaw) < 0.006 && Math.abs(dpitch) < 0.006) {
+          follow.yaw = follow.recenter.yaw;
+          follow.pitch = follow.recenter.pitch;
+          follow.recenter = null;
+        }
+      }
+
       if (pilgrim) {
         pilgrim.getFocusTarget(desiredFocus);
       } else {
         desiredFocus.copy(follow.focus);
       }
-      // Give the extended crook room on both sides. Keep manual yaw and
-      // zoom untouched and centre the turn in the space beside the HUD.
-      swingFrame = lerp(swingFrame, liveSwinging ? 1 : 0, 1 - Math.exp(-dt * (liveSwinging ? 12 : 6)));
-      // Shift over the staff-side shoulder for the sagittal strikes,
-      // without changing player heading, movement axes or orbit settings.
-      cleaveFrame = lerp(cleaveFrame, stage >= 2 ? 1 : 0, 1 - Math.exp(-dt * 5.2));
-      // Look slightly up into the lift so both hands clear the crown
-      // in projection. The horizon settles again before the landing.
-      const charge = stage === 3 ? pilgrim.rig.motion.value.charge : 0;
-      chargeFrame = lerp(chargeFrame, charge, 1 - Math.exp(-dt * 12));
-      const viewYaw = follow.yaw - 0.31 * cleaveFrame - 0.65 * chargeFrame;
-      const sidePanel = !viewState.isTouchLayout && !desktopHudHidden;
-      const panelWidth = sidePanel ? panelEl.offsetWidth : 0;
-      const freeWidth = Math.max(viewState.logicalW * 0.6, viewState.logicalW - panelWidth - 32);
-      const minDist = Math.max(4.65, 6.2 * viewState.logicalH / freeWidth);
-      const distance = lerp(follow.dist, Math.max(minDist, follow.dist), swingFrame);
-      const pan = sidePanel ? swingFrame * Math.min(1.06, 0.43 * distance * panelWidth / viewState.logicalH) : 0;
-      desiredFocus.x -= Math.cos(viewYaw) * pan;
-      desiredFocus.z += Math.sin(viewYaw) * pan;
-      desiredFocus.y += 0.12 * swingFrame + (stage === 3 ? 0.52 * pilgrim.jumpLift : 0) + 0.15 * chargeFrame;
-      follow.focus.lerp(desiredFocus, clamp(dt * 14, 0, 1));
+      follow.focus.lerp(desiredFocus, 1 - Math.exp(-dt * 15));
+
+      // Hard-obstacle spring-arm (farmhouse walls/roofs & steep rising slopes: fast-in, slow-out)
+      const allowedDist = computeHardObstacleMaxDist(
+        follow.focus,
+        follow.yaw,
+        follow.pitch,
+        follow.userDist
+      );
+      const springRate = allowedDist < follow.dist ? 28 : 5.5;
+      follow.dist = lerp(follow.dist, allowedDist, 1 - Math.exp(-dt * springRate));
 
       const targetCamPos = computeFollowCameraPos(
         follow.focus,
-        viewYaw,
-        follow.pitch + 0.15 * swingFrame + 0.19 * cleaveFrame - 0.43 * chargeFrame,
-        distance
+        follow.yaw,
+        follow.pitch,
+        follow.dist
       );
-      camera.position.lerp(targetCamPos, clamp(dt * 16, 0, 1));
+      camera.position.copy(targetCamPos);
       const safeFloor = surfaceHeight(camera.position.x, camera.position.z) + 0.36;
       if (camera.position.y < safeFloor) {
         camera.position.y = safeFloor;
       }
       camera.lookAt(follow.focus);
+    }
+
+    // 4. Update occlusion cutout & terrain warm-gold silhouette uniforms
+    const inPilgrimFollow = (transition ? transition.nextMode : mode) === 'pilgrim';
+    occStrength = lerp(occStrength, inPilgrimFollow ? 1 : 0, 1 - Math.exp(-dt * 12));
+    if (pilgrim) {
+      const actualDist = camera.position.distanceTo(follow.focus);
+      const nearAlpha = inPilgrimFollow ? clamp((actualDist - 0.48) / (1.22 - 0.48), 0.18, 1) : 1;
+      pilgrim.setCameraNearFade?.(nearAlpha);
+      pilgrim.setSilhouetteStrength?.(occStrength * smooth01FromRange(actualDist, 0.9, 1.35));
+      if (occlusionUniforms) {
+        pilgrim.getSightTarget ? pilgrim.getSightTarget(sightTarget) : sightTarget.copy(follow.focus);
+        occlusionUniforms.uOccCam.value.copy(camera.position);
+        occlusionUniforms.uOccTarget.value.copy(sightTarget);
+        occlusionUniforms.uOccFootY.value = pilgrim.y + (pilgrim.jumpLift || 0);
+        occlusionUniforms.uOccParams.value.x = occStrength;
+      }
+    } else if (occlusionUniforms) {
+      occlusionUniforms.uOccParams.value.x = 0;
     }
 
     renderer.render(scene, camera);

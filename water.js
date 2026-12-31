@@ -662,6 +662,14 @@ export function createStream({scene,ground,scenery,river,width,h,obstacles,windU
   underwater(rocks,uniforms,'solid')
   underwater(scenery,uniforms,'solid')
 
+  // Stencil masks for terrain-only silhouette: solid terrain & outcrops write 1; submerged gravel writes 0
+  for (const [m, ref] of [[ground.material, 1], [rocks.material, 1], [gravel.material, 0], [scenery.material, 0]]) {
+    m.stencilWrite = true
+    m.stencilRef = ref
+    m.stencilFunc = T.AlwaysStencilFunc
+    m.stencilZPass = T.ReplaceStencilOp
+  }
+
   const g=new T.PlaneGeometry(2,span,54,820)
   g.rotateX(-PI/2)
   g.translate(0,0,start+span/2)
@@ -675,7 +683,8 @@ export function createStream({scene,ground,scenery,river,width,h,obstacles,windU
   const material=new T.ShaderMaterial({
     vertexShader,fragmentShader,lights:true,fog:true,
     uniforms:{...T.UniformsUtils.merge([T.UniformsLib.lights,T.UniformsLib.fog]),...uniforms},
-    transparent:true,depthWrite:true
+    transparent:true,depthWrite:true,
+    stencilWrite:true,stencilRef:0,stencilFunc:T.AlwaysStencilFunc,stencilZPass:T.ReplaceStencilOp
   })
   const stream=new T.Mesh(g,material)
   // Opaque cutout foliage and submerged geometry have already filled depth.
@@ -694,7 +703,11 @@ function driftLeaves(scene,litter,river,width,obstacles,wind,random,actorWaterUn
     phase:random()*2*PI,speed:.39+.17*random(),scale:.52+.34*random(),
     pushedX:0,
   }))
-  const mesh=new T.InstancedMesh(litter,new T.MeshLambertMaterial({side:T.DoubleSide}),leaves.length)
+  const leafMat=new T.MeshLambertMaterial({
+    side:T.DoubleSide,
+    stencilWrite:true,stencilRef:0,stencilFunc:T.AlwaysStencilFunc,stencilZPass:T.ReplaceStencilOp
+  })
+  const mesh=new T.InstancedMesh(litter,leafMat,leaves.length)
   const m=new T.Object3D(),hues=[0xffc32a,0xf47915,0xe43508,0xffa20c]
   for(let i=0;i<leaves.length;i++)mesh.setColorAt(i,new T.Color(hues[i%hues.length]))
   mesh.frustumCulled=false

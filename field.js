@@ -13,7 +13,7 @@ const isMobileDevice=!renderMode&&Boolean(
 const stageRoot=document.getElementById('stage-root')||document.body
 const scene=new T.Scene(), camera=new T.PerspectiveCamera(30,16/9,.2,160)
 camera.position.set(0,32,46);camera.lookAt(0,0,0)
-const renderer=new T.WebGLRenderer({antialias:true,preserveDrawingBuffer:true})
+const renderer=new T.WebGLRenderer({antialias:true,stencil:true,preserveDrawingBuffer:true})
 renderer.setSize(1920,1080,false);stageRoot.append(renderer.domElement)
 scene.background=new T.Color(0xffefcc)
 scene.fog=new T.Fog(0xffe6ba,52,101)
@@ -84,11 +84,11 @@ for(let i=0;i<pos.count;i++){
  col.multiplyScalar(rand(.92,1.06));colors.push(...col.toArray())
 }
 land.setAttribute('color',new T.Float32BufferAttribute(colors,3));land.computeVertexNormals()
-let ground=new T.Mesh(land,mat);ground.receiveShadow=true;scene.add(ground)
+let ground=new T.Mesh(land,mat);ground.receiveShadow=true;ground.renderOrder=-2;scene.add(ground)
 // Preserve the farm layout independently of the former water geometry.
 seed=1761180506
 const obstacles=[]
-const colliders={boxes:[],segments:[],circles:[]}
+const colliders={boxes:[],segments:[],circles:[],houses:[]}
 const stoneRegistry=createStoneRegistry()
 const wood=0x6a3a25,trim=0x472e29,oak=0xa46132
 const stones=[0x777673,0x696969,0x999184,0xada28a]
@@ -137,6 +137,11 @@ fence(Array.from({length:5},(_,i)=>[-3.1+i*1.6,-1.2+.6*cos(i*.65)]))
 function house(X,Z,angle,S){
  colliders.boxes.push({x:X,z:Z,angle,hx:2.48*S,hz:2.92*S})
  let y=h(X,Z),cs=cos(angle),sn=sin(angle)
+ colliders.houses.push({
+  x:X,y,z:Z,angle,scale:S,
+  wallHx:2.52,wallHz:2.98,wallMinY:-0.4,wallMaxY:2.86,
+  roofHx:3.12,roofHz:3.42,roofMinY:2.42,roofRidgeY:5.72,roofSlope:0.96
+ })
  function P(x,b,z){return [X+S*(x*cs+z*sn),y+b*S,Z+S*(z*cs-x*sn)]}
  function B(x,b,z,w,t,d,c,rz=0){box(...P(x,b,z),w*S,t*S,d*S,c,angle,0,rz)}
  function L(a,b,s,c){beam(P(...a),P(...b),s*S,c)}
@@ -236,7 +241,69 @@ foliage.onBeforeCompile=shader=>{
    outgoingLight+=diffuseColor.rgb*vec3(.27,.19,.105);
    #include <opaque_fragment>`)
 }
-plantTrees({scene,bark:mat,foliage,trees,pines,h})
+const occlusionUniforms={
+ uOccCam:{value:new T.Vector3(0,32,46)},
+ uOccTarget:{value:new T.Vector3(0,1.2,0)},
+ uOccParams:{value:new T.Vector4(0,0.92,0.18,0.32)},
+ uOccFootY:{value:0},
+}
+function applyOcclusionCutout(material,tag){
+ material.stencilWrite=true
+ material.stencilRef=0
+ material.stencilFunc=T.AlwaysStencilFunc
+ material.stencilZPass=T.ReplaceStencilOp
+ const prevCompile=material.onBeforeCompile
+ const prevKey=material.customProgramCacheKey
+ material.customProgramCacheKey=()=>(prevKey?prevKey.call(material):tag)+'+occ-dither-v1'
+ material.onBeforeCompile=(shader,rdr)=>{
+  if(prevCompile)prevCompile.call(material,shader,rdr)
+  Object.assign(shader.uniforms,occlusionUniforms)
+  shader.vertexShader='varying vec3 vOccWorld;\n'+shader.vertexShader.replace(
+   '#include <project_vertex>',
+   '#include <project_vertex>\nvOccWorld=(modelMatrix*vec4(transformed,1.0)).xyz;'
+  )
+  shader.fragmentShader=`
+   uniform vec3 uOccCam;
+   uniform vec3 uOccTarget;
+   uniform vec4 uOccParams;
+   uniform float uOccFootY;
+   varying vec3 vOccWorld;
+  `+shader.fragmentShader.replace(
+   '#include <clipping_planes_fragment>',
+   `#include <clipping_planes_fragment>
+   if(uOccParams.x>0.001){
+    vec3 seg=uOccTarget-uOccCam;
+    float segLen=length(seg);
+    if(segLen>0.42){
+     vec3 dir=seg/segLen;
+     vec3 rel=vOccWorld-uOccCam;
+     float along=dot(rel,dir);
+     if(along>0.08&&along<segLen-0.10){
+      vec3 perpVec=rel-dir*along;
+      // Slightly taller vertical window frames standing human silhouette cleanly
+      perpVec.y*=0.72;
+      float perpDist=length(perpVec);
+      float tRay=clamp(along/segLen,0.0,1.0);
+      float coneR=mix(0.46,uOccParams.y,tRay);
+      if(perpDist<coneR){
+       float radialFade=1.0-smoothstep(coneR*0.34,coneR,perpDist);
+       float depthFade=smoothstep(0.08,0.34,along)*(1.0-smoothstep(segLen-uOccParams.w-0.26,segLen-uOccParams.w,along));
+       float footGuard=smoothstep(uOccFootY+0.08,uOccFootY+0.38,vOccWorld.y);
+       float cutAmt=uOccParams.x*radialFade*depthFade*footGuard;
+       float keepAlpha=1.0-cutAmt*(1.0-uOccParams.z);
+       if(keepAlpha<0.995){
+        float occIgn=fract(52.9829189*fract(dot(floor(gl_FragCoord.xy),vec2(0.06711056,0.00583715))));
+        if(occIgn>=keepAlpha)discard;
+       }
+      }
+     }
+    }
+   }`
+  )
+ }
+ material.needsUpdate=true
+}
+plantTrees({scene,bark:mat,foliage,trees,pines,h,applyOcclusion:renderMode?null:applyOcclusionCutout})
 for(let i=0;i<2200;i++){
  let x=rand(-30,30),z=rand(-25,18),s=rand(.12,.54)
  if(bank(x,z)>.28&&road(x,z)>.1&&(bank(x,z)<1.07||abs(road(x,z)-.4)<.27||trees.some(([a,b])=>hypot(x-a,z-b)<2))){
@@ -286,6 +353,7 @@ const updateWater=createStream({
  scene,ground,scenery,river,width,h,obstacles,windUniforms,litter,
  stoneRegistry,waterUniforms:waterEffects.uniforms
 })
+if(!renderMode)applyOcclusionCutout(scenery.material,'scenery')
 let liveWindRef=null
 const riceInteraction=createRiceInteraction({
  scene,getHeight:h,road,bank,
@@ -295,6 +363,10 @@ const riceInteraction=createRiceInteraction({
  }
 })
 const straw=mat.clone()
+straw.stencilWrite=true
+straw.stencilRef=0
+straw.stencilFunc=T.AlwaysStencilFunc
+straw.stencilZPass=T.ReplaceStencilOp
 straw.customProgramCacheKey=()=>'straw-wind-trample-v4'
 straw.onBeforeCompile=shader=>{
  Object.assign(shader.uniforms,windUniforms,riceInteraction.uniforms)
@@ -464,14 +536,19 @@ if(renderMode){
  renderer.render(scene,camera);window.done=true
 }else{
  Promise.all([import('./controls.js'),import('./wind.js')]).then(([{attachControls},{createScarfMesh,createWindSystem}])=>{
-  const scarf=createScarfMesh(scene,scarfOrigin.x,scarfOrigin.y,scarfOrigin.z,mat)
+  const scarfMat=mat.clone()
+  scarfMat.stencilWrite=true
+  scarfMat.stencilRef=0
+  scarfMat.stencilFunc=T.AlwaysStencilFunc
+  scarfMat.stencilZPass=T.ReplaceStencilOp
+  const scarf=createScarfMesh(scene,scarfOrigin.x,scarfOrigin.y,scarfOrigin.z,scarfMat)
   const wind=createWindSystem({scene,getHeight:h,windUniforms,scarf})
   liveWindRef=wind
   const pilgrim=createPilgrim({
    scene,renderer,getHeight:h,getDeck:deck,getLane:lane,river,width,colliders,wind,
    stoneRegistry,riceInteraction,waterEffects
   })
-  attachControls({scene,camera,renderer,stageRoot,isMobileDevice,getHeight:h,getDeck:deck,getLane:lane,wind,pilgrim})
+  attachControls({scene,camera,renderer,stageRoot,isMobileDevice,getHeight:h,getDeck:deck,getLane:lane,wind,pilgrim,colliders,occlusionUniforms})
   window.done=true
  })
 }

@@ -57,16 +57,26 @@ class FieldCoupledWind extends WindSimulation {
     this.externalSample = null;
     this.charYaw = PILGRIM_SPAWN.yaw;
     this.yawRate = 0;
+    this.yawAccel = 0;
     this.submergeRatio = 0;
     this.fluidRelLocalX = 0;
     this.fluidRelLocalZ = 0;
     this.lastWorldGust = 0;
   }
 
-  setContext({ sample, charYaw, yawRate, submergeRatio = 0, fluidRelLocalX = 0, fluidRelLocalZ = 0 }) {
+  setContext({
+    sample,
+    charYaw,
+    yawRate,
+    yawAccel = 0,
+    submergeRatio = 0,
+    fluidRelLocalX = 0,
+    fluidRelLocalZ = 0,
+  }) {
     this.externalSample = sample || null;
     this.charYaw = charYaw;
     this.yawRate = yawRate || 0;
+    this.yawAccel = yawAccel || 0;
     this.submergeRatio = submergeRatio;
     this.fluidRelLocalX = fluidRelLocalX;
     this.fluidRelLocalZ = fluidRelLocalZ;
@@ -104,9 +114,10 @@ class FieldCoupledWind extends WindSimulation {
     const waterPullZ = this.fluidRelLocalZ * this.submergeRatio * 0.78;
 
     const headwind = Math.max(0, -(localAirZ + waterPullZ));
-    const ambientTurbulence = effMag * 0.24 + this.submergeRatio * 0.18;
+    const spinEnergy = Math.min(0.42, Math.abs(this.yawRate) * 0.055);
+    const ambientTurbulence = effMag * 0.24 + this.submergeRatio * 0.18 + spinEnergy;
     const baseWind = headwind * 0.92 + ambientTurbulence;
-    const turnCross = clamp(-this.yawRate * 0.13, -0.75, 0.75);
+    const turnCross = clamp(-this.yawRate * 0.21 - this.yawAccel * 0.015, -1.12, 1.12);
     const waterDampMul = 1 + this.submergeRatio * 1.05;
 
     for (let i = 0; i < sub; i++) {
@@ -243,6 +254,10 @@ export function createPilgrim({
     uWetness: { value: 0 },
     uActorGroundY: { value: 0 },
   };
+  const nearFadeUniform = { value: 1 };
+  const silhouetteUniforms = {
+    uSilhouetteStrength: { value: 0 },
+  };
   const wettableKeys = new Set([
     'boot',
     'strap',
@@ -262,12 +277,33 @@ export function createPilgrim({
     mat.envMap = envRT.texture;
     mat.envMapIntensity = metallicKeys.has(key) ? 1.15 : 0.26;
 
-    if (wettableKeys.has(key)) {
-      const prevCompile = mat.onBeforeCompile;
-      const prevKey = mat.customProgramCacheKey;
-      mat.customProgramCacheKey = () => (prevKey ? prevKey.call(mat) : key) + '+wetline';
-      mat.onBeforeCompile = (shader, rdr) => {
-        if (prevCompile) prevCompile.call(mat, shader, rdr);
+    if (!mat.transparent) {
+      mat.stencilWrite = true;
+      mat.stencilRef = 2;
+      mat.stencilFunc = T.AlwaysStencilFunc;
+      mat.stencilZPass = T.ReplaceStencilOp;
+    }
+
+    const isWettable = wettableKeys.has(key);
+    const prevCompile = mat.onBeforeCompile;
+    const prevKey = mat.customProgramCacheKey;
+    mat.customProgramCacheKey = () =>
+      (prevKey ? prevKey.call(mat) : key) + (isWettable ? '+wetline+nearfade' : '+nearfade');
+    mat.onBeforeCompile = (shader, rdr) => {
+      if (prevCompile) prevCompile.call(mat, shader, rdr);
+      shader.uniforms.uCharNearAlpha = nearFadeUniform;
+      shader.fragmentShader =
+        'uniform float uCharNearAlpha;\n' +
+        shader.fragmentShader.replace(
+          '#include <clipping_planes_fragment>',
+          `#include <clipping_planes_fragment>
+          if (uCharNearAlpha < 0.995) {
+            float charIgn = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
+            if (charIgn >= uCharNearAlpha) discard;
+          }`
+        );
+
+      if (isWettable) {
         shader.uniforms.uWetHeight = wetUniforms.uWetHeight;
         shader.uniforms.uWetness = wetUniforms.uWetness;
         shader.uniforms.uActorGroundY = wetUniforms.uActorGroundY;
@@ -287,8 +323,8 @@ export function createPilgrim({
             }
             #include <opaque_fragment>`
           );
-      };
-    }
+      }
+    };
     mat.needsUpdate = true;
   }
 
@@ -297,6 +333,7 @@ export function createPilgrim({
 
   let lanternLight = null;
   const buoyantClothMeshes = [];
+  const solidSilhouetteTargets = [];
   rig.root.traverse((o) => {
     if (o.isPointLight) {
       o.color.setHex(0xffb94e);
@@ -304,6 +341,9 @@ export function createPilgrim({
       o.distance = 6.2;
       o.decay = 2;
       lanternLight = o;
+    }
+    if (o.isMesh && o.material && !o.material.transparent && !o.material.isMeshBasicMaterial) {
+      solidSilhouetteTargets.push(o);
     }
     if (o.isMesh && (o.userData.fabric === 'cape' || o.userData.fabric === 'skirt')) {
       const parentName = o.parent?.name || '';
@@ -319,6 +359,57 @@ export function createPilgrim({
       });
     }
   });
+
+  // Cloud-Lantern warm-gold Fresnel rim silhouette (draws ONLY behind stencilRef=1 solid terrain/outcrops;
+  // excludes rice, water, dithered trees/houses, and character self-occlusion!)
+  const silhouetteMat = new T.ShaderMaterial({
+    uniforms: silhouetteUniforms,
+    vertexShader: `
+      varying vec3 vSilNormal;
+      varying vec3 vSilViewDir;
+      void main() {
+        vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+        vSilNormal = normalize(normalMatrix * normal);
+        vSilViewDir = normalize(-mvPos.xyz);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: `
+      uniform float uSilhouetteStrength;
+      varying vec3 vSilNormal;
+      varying vec3 vSilViewDir;
+      void main() {
+        if (uSilhouetteStrength <= 0.005) discard;
+        float ndv = clamp(abs(dot(normalize(vSilNormal), normalize(vSilViewDir))), 0.0, 1.0);
+        float rim = pow(1.0 - ndv, 2.35);
+        vec3 coreCol = vec3(0.26, 0.17, 0.14);
+        vec3 rimCol = vec3(1.18, 0.98, 0.58);
+        vec3 col = mix(coreCol, rimCol, smoothstep(0.10, 0.86, rim));
+        float alpha = uSilhouetteStrength * mix(0.26, 0.78, smoothstep(0.12, 0.92, rim));
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+    transparent: true,
+    depthTest: true,
+    depthFunc: T.GreaterDepth,
+    depthWrite: false,
+    side: T.FrontSide,
+    stencilWrite: true,
+    stencilFunc: T.EqualStencilFunc,
+    stencilRef: 1,
+    stencilFail: T.KeepStencilOp,
+    stencilZFail: T.KeepStencilOp,
+    stencilZPass: T.ZeroStencilOp,
+  });
+
+  for (const targetMesh of solidSilhouetteTargets) {
+    const silMesh = new T.Mesh(targetMesh.geometry, silhouetteMat);
+    silMesh.name = 'PilgrimTerrainSilhouette';
+    silMesh.castShadow = false;
+    silMesh.receiveShadow = false;
+    silMesh.renderOrder = 6;
+    targetMesh.add(silMesh);
+  }
 
   const actor = new T.Group();
   actor.name = 'Cloud-Lantern Pilgrim';
@@ -390,6 +481,7 @@ export function createPilgrim({
     standingRock: initSupport.rock,
     yaw: PILGRIM_SPAWN.yaw,
     yawRate: 0,
+    yawAccel: 0,
     vx: 0,
     vz: 0,
     speed: 0,
@@ -416,8 +508,16 @@ export function createPilgrim({
     accelFwd: 0,
     accelLat: 0,
     turnBank: 0,
+    turnCurve: 0,
     steerLead: 0,
+    steerGaze: 0,
+    steerNeck: 0,
+    steerThorax: 0,
+    steerPelvis: 0,
     cutImpulse: 0,
+    cutDir: 1,
+    pivotImpulse: 0,
+    strideMobility: 1,
     footDownL: true,
     footDownR: true,
     // Live tracked limb world kinematics
@@ -561,37 +661,187 @@ export function createPilgrim({
       p.fingers = Math.max(0.03, p.fingers - 0.09 * brush);
     }
 
-    // 4. World-Space Steering, Centripetal Banking, Plant-and-Cut Pivot & Inertial Pitch:
-    //    Top-down cranio-caudal gaze/head/thorax lead into turns, inward COM banking (v*omega/g),
-    //    athletic hip sink during >100° sharp reversals, and acceleration/braking posture coupling.
-    const steer = state.steerLead;
-    if (Math.abs(steer) > 0.002) {
-      p.look += 0.22 * steer;
-      p.neckYaw += 0.17 * steer;
-      p.twist += 0.14 * steer;
-      p.waistYaw += 0.075 * steer;
+    // 4. Whole-Body Turning & Steering Biomechanics:
+    //    - 4-tier cranio-caudal anticipation sequence (Gaze -> Neck -> Thorax -> Pelvis + X-factor axial torsion)
+    //    - Centripetal ankle-to-shoulder lean (arctan(v*omega/g)) + Vestibulo-Collic Reflex (VCR) head horizon stabilization
+    //    - Asymmetric inside/outside curve footwork (stepXL/stepXR, differential arc stride zL/zR, toe-out/in splay & knee track)
+    //    - Standing-start pivot-step initiation & high-speed signed outside-foot plant-and-cut
+    //    - Asymmetric upper-limb & cloud-lantern staff angular-momentum counterbalance
+    p.stepXL = 0;
+    p.stepXR = 0;
+
+    // Sample live single-support swing mobility for stride-coupled world yaw pivoting
+    const swingMaskL = smooth01(p.hL / 18);
+    const swingMaskR = smooth01(p.hR / 18);
+    state.strideMobility = isGait ? Math.max(swingMaskL, swingMaskR) : 1;
+
+    const sGaze = state.steerGaze;
+    const sNeck = state.steerNeck;
+    const sThorax = state.steerThorax;
+    const sPelvis = state.steerPelvis;
+    const axialTorsion = sThorax - sPelvis; // + = shoulders twisted further into turn than hips
+
+    if (
+      Math.abs(sGaze) > 0.002 ||
+      Math.abs(sThorax) > 0.002 ||
+      Math.abs(sPelvis) > 0.002
+    ) {
+      const steerGain = isSwinging ? 0.36 : 1.0;
+      p.look += 0.54 * sGaze * steerGain;
+      p.neckYaw += 0.39 * sNeck * steerGain;
+      p.twist += 0.27 * sThorax * steerGain;
+      p.waistYaw += (0.14 * sPelvis + 0.06 * sThorax) * steerGain;
+      // Pelvis briefly anchors against stance push-off during turn onset, then sweeps through
+      if (!isSwinging) {
+        p.yaw += 0.08 * sPelvis - 0.11 * axialTorsion;
+      }
+      // Subtle downward visual path-spotting scan on sharp turns & shoulder girdle protraction lead
+      const sharpGaze = smooth01((Math.abs(sGaze) - 0.28) / 0.95);
+      p.nod += 0.048 * sharpGaze * steerGain;
+      p.protractR += 5.8 * sThorax * steerGain;
+      p.protractL -= 5.2 * sThorax * steerGain;
     }
 
     const bank = state.turnBank;
-    if (Math.abs(bank) > 0.002 && !state.isAirborne) {
-      // +bank = turning left (+X): shift COM inward (+X) and lean upper chain inward (-Z Euler)
-      p.x += 17 * bank;
-      p.bank -= 0.21 * bank;
-      p.waistRoll -= 0.25 * bank;
-      p.tilt -= 0.36 * bank;
-      p.neckRoll -= 0.13 * bank;
-      p.spread += 0.15 * Math.abs(bank);
-      p.out += 0.09 * Math.max(0, -bank) + 0.045 * Math.abs(bank);
+    if (Math.abs(bank) > 0.002 && !state.isAirborne && !isSwinging) {
+      // +bank = turning left (+X): translate pelvis COM inward (+X) so IK legs form a true diagonal
+      // centripetal thrust angle, bank torso inward (-Z Euler), and keep head ~76% horizon-level via VCR!
+      p.x += 44 * bank;
+      p.bank -= 0.27 * bank;
+      p.waistRoll -= 0.36 * bank;
+      p.tilt -= 0.45 * bank;
+      p.neckRoll -= 0.23 * bank;
+      p.tip -= 0.11 * bank;
+      // Slight athletic COM knee-flexion lowering to maintain outer-leg extension reach on banked curves
+      p.y -= 11 * Math.abs(bank);
     }
 
+    // Curve-running & pivot-stepping asymmetric lower-limb footwork
+    const curve = state.turnCurve; // [-1..1], + = turning left (+X), - = turning right (-X)
+    const piv = state.pivotImpulse; // signed standing-start pivot impulse (+ = left, - = right)
+    if (!state.isAirborne && !isSwinging && !state.crouched) {
+      const footSteer = clamp(0.58 * curve + 0.42 * sPelvis + 0.45 * piv, -1.15, 1.15);
+      if (isGait && (Math.abs(curve) > 0.015 || Math.abs(footSteer) > 0.02)) {
+        const leftTurn = Math.max(0, curve);
+        const rightTurn = Math.max(0, -curve);
+
+        // Differential inside vs outside arc stride length (Chang & Kram 2007)
+        p.zL *= 1 - 0.14 * leftTurn + 0.11 * rightTurn;
+        p.zR *= 1 - 0.14 * rightTurn + 0.11 * leftTurn;
+
+        // Inside swing boot lifts higher to clear the ground under inward bank
+        p.hL += 15 * leftTurn * swingMaskL;
+        p.hR += 15 * rightTurn * swingMaskR;
+
+        // Lateral swing-foot redirection into turn arc + subtle stance-foot ground anchor
+        const lateSwingL = swingMaskL * smooth01((p.zL + 110) / 190);
+        const lateSwingR = swingMaskR * smooth01((p.zR + 110) / 190);
+        if (footSteer >= 0) {
+          // Turning Left (+X): Left leg (inside) steps open into +X; Right leg (outside) braces outboard (-X) in stance & arcs inward in late swing
+          p.stepXL += 24 * footSteer * lateSwingL - 7 * curve * (1 - swingMaskL);
+          p.stepXR += 12 * footSteer * lateSwingR - 11 * leftTurn * (1 - swingMaskR);
+        } else {
+          // Turning Right (-X): Right leg (inside) steps open into -X; Left leg (outside) braces outboard (+X) in stance & arcs inward in late swing
+          p.stepXR += 24 * footSteer * lateSwingR - 7 * curve * (1 - swingMaskR);
+          p.stepXL += 12 * footSteer * lateSwingL + 11 * rightTurn * (1 - swingMaskL);
+        }
+
+        // Inside foot & knee externally rotate generously into the exit tangent;
+        // outside foot braces slightly toe-out in stance and adducts into the curve during swing
+        if (footSteer >= 0) {
+          const mag = footSteer;
+          p.splayL += 0.24 * mag * swingMaskL + 0.11 * leftTurn * (1 - swingMaskL);
+          p.trackL += 0.20 * mag * swingMaskL + 0.09 * leftTurn * (1 - swingMaskL);
+          p.splayR += -0.12 * mag * swingMaskR + 0.05 * leftTurn * (1 - swingMaskR);
+          p.trackR += -0.09 * mag * swingMaskR + 0.04 * leftTurn * (1 - swingMaskR);
+        } else {
+          const mag = -footSteer;
+          p.splayR += 0.24 * mag * swingMaskR + 0.11 * rightTurn * (1 - swingMaskR);
+          p.trackR += 0.20 * mag * swingMaskR + 0.09 * rightTurn * (1 - swingMaskR);
+          p.splayL += -0.12 * mag * swingMaskL + 0.05 * rightTurn * (1 - swingMaskL);
+          p.trackL += -0.09 * mag * swingMaskL + 0.04 * rightTurn * (1 - swingMaskL);
+        }
+      }
+
+      // Standing-start turn-in-place / pivot initiation step (lifts inside lead boot & coils knees)
+      if (Math.abs(piv) > 0.008) {
+        const pivMag = Math.abs(piv);
+        p.y -= 15 * pivMag;
+        p.lean += 0.055 * pivMag;
+        p.lumbar += 0.036 * pivMag;
+        if (piv > 0) {
+          p.hL += 24 * pivMag * (1 - 0.45 * swingMaskL);
+          p.stepXL += 16 * pivMag;
+          p.splayL += 0.24 * pivMag;
+          p.trackL += 0.18 * pivMag;
+        } else {
+          p.hR += 24 * pivMag * (1 - 0.45 * swingMaskR);
+          p.stepXR -= 16 * pivMag;
+          p.splayR += 0.24 * pivMag;
+          p.trackR += 0.18 * pivMag;
+        }
+      }
+    }
+
+    // High-speed signed Plant-and-Cut / 180° hairpin reversal biomechanics:
+    // Outside braking foot plants wide laterally while hips sink & shift toward new exit heading
     const cut = state.cutImpulse;
-    if (cut > 0.004 && !state.isAirborne) {
-      p.y -= 23 * cut;
-      p.width += 8 * cut;
-      p.lean += 0.088 * cut;
-      p.lumbar += 0.058 * cut;
-      p.pelvisPitch += 0.038 * cut;
-      p.fold = sat(p.fold + 0.16 * cut);
+    if (cut > 0.004 && !state.isAirborne && !isSwinging) {
+      const cd = state.cutDir; // +1 = cutting left (+X), -1 = cutting right (-X)
+      p.y -= 34 * cut;
+      p.width += 10 * cut;
+      p.x += 22 * cut * cd;
+      p.bank -= 0.14 * cut * cd;
+      p.waistRoll -= 0.18 * cut * cd;
+      p.tilt -= 0.22 * cut * cd;
+      p.tip += 0.06 * cut * cd;
+      p.lean += 0.115 * cut;
+      p.lumbar += 0.074 * cut;
+      p.pelvisPitch += 0.048 * cut;
+      p.fold = sat(p.fold + 0.22 * cut);
+      if (cd > 0) {
+        // Cutting left: Right foot (outside) plants wide outboard (-X) to brake; Left foot opens into exit
+        p.stepXR -= 20 * cut;
+        p.splayR += 0.10 * cut;
+        p.stepXL += 14 * cut;
+        p.splayL += 0.20 * cut;
+        p.hL += 16 * cut * swingMaskL;
+      } else {
+        // Cutting right: Left foot (outside) plants wide outboard (+X) to brake; Right foot opens into exit
+        p.stepXL += 20 * cut;
+        p.splayL += 0.10 * cut;
+        p.stepXR -= 14 * cut;
+        p.splayR += 0.20 * cut;
+        p.hR += 16 * cut * swingMaskR;
+      }
+    }
+
+    // Asymmetric upper-limb & cloud-lantern staff angular-momentum counterbalance
+    const turnEffort = clamp(0.62 * bank + 0.32 * clamp(sThorax, -0.75, 0.75) + 0.28 * piv, -0.6, 0.6);
+    if ((Math.abs(turnEffort) > 0.006 || cut > 0.006) && !isSwinging) {
+      const absTurn = Math.abs(turnEffort);
+      // Free right arm (-X) abducts for rotational stability & counter-drives torso angular momentum
+      p.spread += 0.28 * absTurn + 0.20 * cut;
+      if (turnEffort >= 0) {
+        // Turning Left (Right arm is outside): sweeps forward & bends athletically; Left staff clears inside hip
+        p.arm -= 0.26 * turnEffort;
+        p.bend += 0.22 * turnEffort + 0.14 * cut;
+        p.sweep += 0.15 * turnEffort;
+        p.reach += 24 * turnEffort;
+        p.forward += 16 * turnEffort;
+        p.out += 0.13 * turnEffort;
+        p.elbowOut += 0.12 * turnEffort;
+      } else {
+        // Turning Right (Staff is outside, Right arm is inside): Staff lifts/opens as outer counterweight; Right arm clears hip
+        const rt = -turnEffort;
+        p.arm += 0.18 * rt;
+        p.bend += 0.16 * rt + 0.14 * cut;
+        p.liftR += 4.5 * rt;
+        p.raise += 22 * rt;
+        p.reach += 16 * rt;
+        p.elbowOut += 0.10 * rt;
+        p.staff += 0.075 * rt;
+      }
     }
 
     if (!state.isAirborne && Math.abs(state.accelFwd) > 0.05) {
@@ -877,7 +1127,7 @@ export function createPilgrim({
     footShadows.forEach((plane, idx) => {
       const side = idx ? 'R' : 'L';
       const h = p['h' + side];
-      const lx = idx ? -p.width : p.width + p.stepX;
+      const lx = (idx ? -p.width : p.width + p.stepX) + (p['stepX' + side] || 0);
       const lz = p['z' + side] + 33 + 29 * p['foot' + side];
       plane.position.set(lx, 1.2, lz);
       plane.scale.set(168 + h, 266 + h, 1);
@@ -1001,6 +1251,19 @@ export function createPilgrim({
       return out.set(state.x, state.groundY + baseFocus + state.jumpLift * 0.25, state.z);
     },
 
+    getSightTarget(out = new T.Vector3()) {
+      const torsoH = state.crouched ? 0.72 : 1.12;
+      return out.set(state.x, state.groundY + torsoH + state.jumpLift * 0.65, state.z);
+    },
+
+    setCameraNearFade(alpha) {
+      nearFadeUniform.value = clamp(alpha, 0.16, 1);
+    },
+
+    setSilhouetteStrength(strength) {
+      silhouetteUniforms.uSilhouetteStrength.value = clamp(strength, 0, 1);
+    },
+
     toggleCrouch() {
       if (!rig.motion.canRecover || rig.motion.action === 'jump' || state.wadeDepth > DEEP_WATER_CROUCH_LIMIT) {
         return state.crouched;
@@ -1026,6 +1289,7 @@ export function createPilgrim({
       state.z = PILGRIM_SPAWN.z;
       state.yaw = PILGRIM_SPAWN.yaw;
       state.yawRate = 0;
+      state.yawAccel = 0;
       state.vx = 0;
       state.vz = 0;
       state.speed = 0;
@@ -1038,8 +1302,16 @@ export function createPilgrim({
       state.accelFwd = 0;
       state.accelLat = 0;
       state.turnBank = 0;
+      state.turnCurve = 0;
       state.steerLead = 0;
+      state.steerGaze = 0;
+      state.steerNeck = 0;
+      state.steerThorax = 0;
+      state.steerPelvis = 0;
       state.cutImpulse = 0;
+      state.cutDir = 1;
+      state.pivotImpulse = 0;
+      state.strideMobility = 1;
       state.wetHeight = 0;
       state.wetness = 0;
       state.waterlogSaturation = 0;
@@ -1162,8 +1434,10 @@ export function createPilgrim({
       let animRate = 1.0;
       let targetSteerLead = 0;
 
-      state.cutImpulse *= Math.exp(-dt * 6.5);
+      state.cutImpulse *= Math.exp(-dt * 6.2);
       if (state.cutImpulse < 0.002) state.cutImpulse = 0;
+      state.pivotImpulse *= Math.exp(-dt * 7.8);
+      if (Math.abs(state.pivotImpulse) < 0.002) state.pivotImpulse = 0;
 
       if (rig.motion.action === 'jump') {
         const ph = rig.motion.phase;
@@ -1287,33 +1561,91 @@ export function createPilgrim({
           const dirZ = moveZ / moveMag;
           const targetYaw = Math.atan2(dirX, dirZ);
           const yawErr = shortestAngleDelta(state.yaw, targetYaw);
-          targetSteerLead = clamp(yawErr, -1.05, 1.05);
+          const absErr = Math.abs(yawErr);
+          // Smooth soft-saturated gaze anticipation up to ~1.35 rad so large 120°–180° turns look over the shoulder
+          targetSteerLead = Math.sign(yawErr) * (1.36 * Math.tanh(absErr * 0.92));
 
-          // Plant-and-cut pivot biomechanics when reversing direction (>95°) at speed
-          if (Math.abs(yawErr) > 1.65 && state.speed > 1.45) {
-            const rev = smooth01((Math.abs(yawErr) - 1.55) / 1.15) * sat(state.speed / 2.8);
+          // 1) Standing-start / slow-speed turn-in-place pivot initiation (prevents hovercraft backward drift!)
+          if (absErr > 0.62 && state.speed < 1.35) {
+            const pivNeed =
+              smooth01((absErr - 0.52) / 1.75) * (1 - smooth01(state.speed / 1.45));
+            if (pivNeed > Math.abs(state.pivotImpulse)) {
+              state.pivotImpulse = pivNeed * (yawErr >= 0 ? 1 : -1);
+            }
+          }
+
+          // 2) High-speed Plant-and-Cut / >95° reversal biomechanics (records outside braking foot side via cutDir!)
+          if (absErr > 1.58 && state.speed > 1.45) {
+            const rev = smooth01((absErr - 1.48) / 1.15) * sat(state.speed / 2.65);
+            if (rev >= state.cutImpulse * 0.85) {
+              state.cutDir = yawErr >= 0 ? 1 : -1;
+            }
             state.cutImpulse = Math.max(state.cutImpulse, rev);
           }
 
-          const pivotTurnBoost = 1 + 0.42 * state.cutImpulse;
-          state.yaw += yawErr * Math.min(1, dt * 11.5 * turnRateScale * pivotTurnBoost);
+          // 3) Stride-synchronized & speed-adaptive angular velocity:
+          //    - Standing/slow pivot spins briskly while unloaded
+          //    - Continuous curve-running respects centripetal speed coupling & pulses with single-support swing phase
+          //    - Sharp plant-and-cut peaks pivot rate right inside the low-speed braking trough
+          const lowSpeedPivotBoost = 1 + 0.58 * Math.abs(state.pivotImpulse);
+          const cutPivotBoost = 1 + 0.68 * state.cutImpulse;
+          const strideSyncMod = lerp(0.76, 1.22, state.strideMobility);
+          const speedTurnDamp = sprinting && state.cutImpulse < 0.12 ? 0.86 : 1.0;
+          const effTurnRate =
+            11.4 * turnRateScale * lowSpeedPivotBoost * cutPivotBoost * strideSyncMod * speedTurnDamp;
+          state.yaw += yawErr * (1 - Math.exp(-dt * effTurnRate));
 
-          const cutSpeedMod = lerp(1.0, 0.34, state.cutImpulse);
-          const targetSteadySpeed = (sprinting ? RUN_SPEED : WALK_SPEED) * moveMag * envSpeedFactor;
-          const baseSpeed = targetSteadySpeed * cutSpeedMod;
-          desiredVx = dirX * baseSpeed;
-          desiredVz = dirZ * baseSpeed;
+          // 4) Heading-alignment propulsion gate & forward-arc velocity vectoring:
+          //    Prevents moonwalking backward while turning from rest and carves smooth J-arcs into new headings!
+          const liveErr = shortestAngleDelta(state.yaw, targetYaw);
+          const headingCos = Math.cos(liveErr);
+          const lowSpdWeight = 1 - smooth01(state.speed / 2.1);
+          const alignGate = lerp(
+            1.0,
+            lerp(0.14, 1.0, smooth01((headingCos + 0.22) / 1.12)),
+            lowSpdWeight
+          );
+          const cutSpeedMod = lerp(1.0, 0.22, state.cutImpulse);
+          const curveDragMod = 1 - 0.08 * smooth01((absErr - 0.45) / 1.2);
+          const targetSteadySpeed =
+            (sprinting ? RUN_SPEED : WALK_SPEED) * moveMag * envSpeedFactor;
+          const baseSpeed = targetSteadySpeed * cutSpeedMod * alignGate * curveDragMod;
+
+          // Blend velocity direction along live body heading during initial standing/cut pivot so trajectory arcs naturally
+          const arcFollow = clamp(
+            0.68 * Math.abs(state.pivotImpulse) + 0.45 * state.cutImpulse,
+            0,
+            0.78
+          );
+          const faceX = Math.sin(state.yaw);
+          const faceZ = Math.cos(state.yaw);
+          let velDirX = lerp(dirX, faceX, arcFollow);
+          let velDirZ = lerp(dirZ, faceZ, arcFollow);
+          const vdLen = Math.hypot(velDirX, velDirZ) || 1;
+          velDirX /= vdLen;
+          velDirZ /= vdLen;
+
+          desiredVx = velDirX * baseSpeed;
+          desiredVz = velDirZ * baseSpeed;
           rig.play(sprinting ? 'run' : 'walk');
-          // Couple stride cadence to live velocity ramp + environmental drag so startups & cuts feel weighted
+          // Couple stride cadence to live velocity + pivot/turn footwork activity so turning in place keeps lively stepping!
           const speedRatio = sat(state.speed / Math.max(0.5, targetSteadySpeed));
-          const baseCadence = sprinting ? lerp(0.98, 1.38, speedRatio) : lerp(0.90, 1.28, speedRatio);
+          const turnFootActivity = Math.max(speedRatio, 0.58 * Math.abs(state.pivotImpulse) + 0.45 * state.cutImpulse);
+          const baseCadence = sprinting
+            ? lerp(0.98, 1.38, turnFootActivity)
+            : lerp(0.92, 1.28, turnFootActivity);
           animRate = baseCadence * lerp(0.82, 1, sat(envSpeedFactor));
         } else {
           rig.play(state.crouched ? 'crouch' : 'stand');
         }
       }
 
-      state.steerLead = lerp(state.steerLead, targetSteerLead, Math.min(1, dt * 14));
+      // 4-tier causal cranio-caudal steering cascade (Gaze 38ms -> Neck 62ms -> Thorax 95ms -> Pelvis 165ms)
+      state.steerGaze = lerp(state.steerGaze, targetSteerLead, 1 - Math.exp(-dt * 26));
+      state.steerNeck = lerp(state.steerNeck, state.steerGaze, 1 - Math.exp(-dt * 16));
+      state.steerThorax = lerp(state.steerThorax, state.steerNeck, 1 - Math.exp(-dt * 10.5));
+      state.steerPelvis = lerp(state.steerPelvis, state.steerThorax, 1 - Math.exp(-dt * 6.0));
+      state.steerLead = state.steerThorax;
 
       // Hydrodynamic added mass increases effective inertia in deep water;
       // airborne trajectory has lower horizontal traction to obey ballistic momentum conservation.
@@ -1411,7 +1743,12 @@ export function createPilgrim({
         Math.min(1, dt * 7.5)
       );
 
-      state.yawRate = shortestAngleDelta(prevYaw, state.yaw) / Math.max(dt, 1e-4);
+      const prevYawRate = state.yawRate;
+      const instYawRate = shortestAngleDelta(prevYaw, state.yaw) / Math.max(dt, 1e-4);
+      state.yawRate = lerp(state.yawRate, instYawRate, 1 - Math.exp(-dt * 22));
+      const rawYawAccel = (state.yawRate - prevYawRate) / Math.max(dt, 1e-4);
+      state.yawAccel = lerp(state.yawAccel, clamp(rawYawAccel, -45, 45), 1 - Math.exp(-dt * 16));
+
       const rawAx = (actualDx / Math.max(dt, 1e-4) - prevVx) / Math.max(dt, 1e-4);
       const rawAz = (actualDz / Math.max(dt, 1e-4) - prevVz) / Math.max(dt, 1e-4);
       const localAfwd = rawAx * sinY + rawAz * cosY;
@@ -1421,8 +1758,10 @@ export function createPilgrim({
 
       const targetBank = state.isAirborne
         ? 0
-        : clamp((state.speed * state.yawRate) / 15.5, -0.32, 0.32);
-      state.turnBank = lerp(state.turnBank, targetBank, Math.min(1, dt * 10));
+        : clamp((state.speed * state.yawRate) / 13.5, -0.40, 0.40);
+      state.turnBank = lerp(state.turnBank, targetBank, 1 - Math.exp(-dt * 11));
+      const targetCurve = state.isAirborne ? 0 : clamp(state.yawRate / 4.2, -1.0, 1.0);
+      state.turnCurve = lerp(state.turnCurve, targetCurve, 1 - Math.exp(-dt * 12));
 
       const submergeRatio = smooth01((liveSubmerge - 0.18) / 0.65);
 
@@ -1431,6 +1770,7 @@ export function createPilgrim({
         sample: windSample,
         charYaw: state.yaw,
         yawRate: state.yawRate,
+        yawAccel: state.yawAccel,
         submergeRatio,
         fluidRelLocalX,
         fluidRelLocalZ,
@@ -1495,8 +1835,16 @@ export function createPilgrim({
       state.accelFwd = 0;
       state.accelLat = 0;
       state.turnBank = 0;
+      state.turnCurve = 0;
       state.steerLead = 0;
+      state.steerGaze = 0;
+      state.steerNeck = 0;
+      state.steerThorax = 0;
+      state.steerPelvis = 0;
       state.cutImpulse = 0;
+      state.cutDir = 1;
+      state.pivotImpulse = 0;
+      state.strideMobility = 1;
       const sup = supportSurfaceAt(x, z, onBridge);
       state.groundY = sup.y;
       state.standingRock = sup.rock;
