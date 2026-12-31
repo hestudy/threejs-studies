@@ -1329,6 +1329,7 @@ export function createPilgrim({
       rig.motion.fade = null;
       rig.motion.action = 'stand';
       rig.motion.phase = 0;
+      rig.motion.turnBase = 0;
       rig.step(1 / 60);
       riceInteraction?.clear();
       waterEffects?.clear();
@@ -1531,23 +1532,29 @@ export function createPilgrim({
             state.jumpStartGroundY = state.groundY;
             state.jumpDirX = Math.sin(state.yaw);
             state.jumpDirZ = Math.cos(state.yaw);
-            state.jumpTakeoffSpeed = 2.55 * envSpeedFactor;
+            state.jumpTakeoffSpeed = 2.46 * envSpeedFactor;
             if (state.wadeDepth > 0.04) waterEffects?.notifyJumpSplash(state.x, state.z, state.wadeDepth, true);
           }
           desiredVx = state.jumpDirX * state.jumpTakeoffSpeed;
           desiredVz = state.jumpDirZ * state.jumpTakeoffSpeed;
         } else {
-          if (moving && t < combo.release) {
+          // Allow directional steering during initial windup & inter-stage SSC coil windows;
+          // lock world heading axis while executing active 360° pivot spins to prevent drift.
+          const inSteerWindow =
+            t < 0.25 || (t > 0.96 && t < 1.28) || (t > 2.06 && t < combo.release);
+          if (moving && inSteerWindow) {
             const yawErr = shortestAngleDelta(state.yaw, Math.atan2(moveX, moveZ));
             targetSteerLead = clamp(yawErr * 0.45, -0.5, 0.5);
-            state.yaw += yawErr * Math.min(1, dt * 3.6 * turnRateScale);
+            state.yaw += yawErr * Math.min(1, dt * 5.2 * turnRateScale);
           }
-          // Plant the lead foot, advance behind the vertical blow, then
-          // push through both legs into a fixed-heading ballistic leap.
+          // Grounded step-in advancement (~0.41m per sweep+spin stage), then
+          // explosive run-up thrust into the ~1.72m Stage-3 ballistic leap smash.
           let drive = 0;
-          if (t > 0.1 && t < 0.37) drive = 0.75 * Math.sin(Math.PI * (t - 0.1) / 0.27);
-          if (t > 0.87 && t < 1.17) drive = 1.36 * Math.sin(Math.PI * (t - 0.87) / 0.3);
-          if (t > 1.78 && t <= combo.release) drive = 2.55 * smooth01((t - 1.78) / (combo.release - 1.78));
+          if (t > 0.08 && t < 0.46) drive = 1.68 * Math.sin((Math.PI * (t - 0.08)) / 0.38);
+          else if (t > 1.12 && t < 1.50) drive = 1.68 * Math.sin((Math.PI * (t - 1.12)) / 0.38);
+          else if (t > 2.34 && t <= combo.release) {
+            drive = 2.46 * smooth01((t - 2.34) / (combo.release - 2.34));
+          }
           desiredVx = Math.sin(state.yaw) * drive * envSpeedFactor;
           desiredVz = Math.cos(state.yaw) * drive * envSpeedFactor;
         }
@@ -1766,20 +1773,27 @@ export function createPilgrim({
       const submergeRatio = smooth01((liveSubmerge - 0.18) / 0.65);
 
       const windSample = wind?.sampleAt ? wind.sampleAt(state.x, state.z) : null;
+      const rootTurn = rig.motion.value.turn || 0;
+      const rootTurnVel = rig.motion.velocity?.turn || 0;
+      const effYaw = state.yaw + rootTurn;
+      const effCosY = Math.cos(effYaw);
+      const effSinY = Math.sin(effYaw);
+      const effFluidLocalX = fluidRelWorldX * effCosY - fluidRelWorldZ * effSinY;
+      const effFluidLocalZ = fluidRelWorldX * effSinY + fluidRelWorldZ * effCosY;
       coupledWind.setContext({
         sample: windSample,
-        charYaw: state.yaw,
-        yawRate: state.yawRate,
+        charYaw: effYaw,
+        yawRate: state.yawRate + rootTurnVel,
         yawAccel: state.yawAccel,
         submergeRatio,
-        fluidRelLocalX,
-        fluidRelLocalZ,
+        fluidRelLocalX: effFluidLocalX,
+        fluidRelLocalZ: effFluidLocalZ,
       });
 
       // Step motion -> environmental kinematics -> 2-bone IK -> cloth physics!
       syncTransform();
       rig.step(dt * animRate);
-      applyGarmentWaterBuoyancy(dt, fluidRelLocalX, fluidRelLocalZ, coupledWind.time);
+      applyGarmentWaterBuoyancy(dt, effFluidLocalX, effFluidLocalZ, coupledWind.time);
 
       updateLimbWorldKinematics(dt);
       updateFootShadowsAndFootfalls();
@@ -1889,6 +1903,7 @@ export function createPilgrim({
       rig.motion.fade = null;
       rig.motion.action = action;
       rig.motion.phase = 0;
+      rig.motion.turnBase = 0;
       const warmupSteps = Math.max(96, Math.round((durations[action] + phaseOffset * durations[action]) * 60));
       for (let i = 0; i < warmupSteps; i++) {
         rig.step(1 / 60, i === warmupSteps - 1);

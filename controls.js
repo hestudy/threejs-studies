@@ -1004,7 +1004,7 @@ export function attachControls({
       </div>
       <div class="hud-presets" id="hud-presets"></div>
       <div class="hud-actions-row" id="hud-actions-row">
-        <button class="hud-btn" id="btn-swing-staff" title="左键 / J 连按或长按出招 · 横扫 → 竖劈 → 跳劈">挥棍<span class="hud-kbd" style="margin-left:4px;margin-right:0">左键/J</span></button>
+        <button class="hud-btn" id="btn-swing-staff" title="左键 / J 连按或长按出招 · 双手旋风横扫 → 回风反扫 → 腾空跳砸">挥棍<span class="hud-kbd" style="margin-left:4px;margin-right:0">左键/J</span></button>
         <button class="hud-btn" id="btn-reset-spawn">起点<span class="hud-kbd" style="margin-left:4px;margin-right:0">⇧R</span></button>
       </div>
       <div class="hud-wind-row" id="hud-wind-row">
@@ -2284,7 +2284,7 @@ export function attachControls({
   let lastStage = 0;
   let occStrength = 1;
   const sightTarget = new T.Vector3();
-  const strikeNames = ['挥棍', '横扫', '竖劈', '跳劈'];
+  const strikeNames = ['挥棍', '横扫', '反扫', '跳砸'];
 
   const animate = (now) => {
     requestAnimationFrame(animate);

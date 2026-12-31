@@ -50,7 +50,7 @@ test('a gust leads in the light layer and replays identically at 30 and 60 fps',
 test('all pairwise action transitions and mid-fade interruptions maintain C1 continuity',()=>{
   const dt=1/240
   const linearCols=new Set([
-    'slide','stepX','x','y','z','zL','zR','hL','hR','width','reach','raise','forward',
+    'slide','spacing','stepX','gripX','gripY','gripZ','x','y','z','zL','zR','hL','hR','width','reach','raise','forward',
     'ribs','suspension','liftL','liftR','protractL','protractR'
   ])
   for(const from of actions){
@@ -172,14 +172,14 @@ test('one strike per tap, with at most one continuation buffered',()=>{
   for(const strikes of [1,2,3]){
     const loco=new Locomotion()
     loco.attack()
-    for(let tick=1;tick<=168;tick++){
-      if((tick===20&&strikes>=2)||(tick===65&&strikes===3)){
+    for(let tick=1;tick<=210;tick++){
+      if((tick===30&&strikes>=2)||(tick===96&&strikes===3)){
         loco.attack()
         loco.attack() // two taps in one stage cannot skip the next one
       }
       loco.step(1/60)
-      assert.equal(loco.stage,Math.min(strikes,tick<48?1:tick<96?2:3))
-      if(tick===39||tick===87&&strikes>1||tick===140&&strikes===3)assert.equal(loco.canRecover,false)
+      assert.equal(loco.stage,Math.min(strikes,tick<=67?1:tick<=134?2:3))
+      if(tick===50||(tick===115&&strikes>1)||(tick===185&&strikes===3))assert.equal(loco.canRecover,false)
     }
     if(strikes<3){
       assert.ok(Math.abs(loco.swingTime-(strikes===1?combo.sweep:combo.cleave))<1e-7)
@@ -188,15 +188,17 @@ test('one strike per tap, with at most one continuation buffered',()=>{
   }
 })
 
-test('sweep and standing cleave stay grounded, leap follows a single ballistic arc',()=>{
+test('two-handed whirlwind sweeps spin ±360° while grounded, leap follows a single ballistic arc',()=>{
   const loco=new Locomotion('swing')
   const last={...loco.value}
-  let maxSlide=0,peak=0
+  let maxSlide=0,peak=0,minTurn=0,maxSpacing=0
   for(let frame=1;frame<=Math.round(60*durations.swing);frame++){
     const p=loco.step(1/60),t=frame/60
-    if(t<=1.45||t>=3.13)assert.equal(p.twoHand,0)
-    if(t>=1.74&&t<=2.85)assert.equal(p.twoHand,1,'both hands must hold through landing')
-    if(t>=2.24&&t<=2.36){
+    if(t>=3.76)assert.equal(p.twoHand,0)
+    if(t>=.42&&t<=3.48)assert.equal(p.twoHand,1,'both hands must hold through all three stages and landing')
+    if(Math.abs(t-combo.sweep)<.01)assert.ok(Math.abs(p.turn+Math.PI*2)<.02,'stage 1 completes -360° clockwise spin')
+    if(Math.abs(t-combo.cleave)<.01)assert.ok(Math.abs(p.turn)<.02,'stage 2 completes +360° counter-clockwise spin')
+    if(t>=2.86&&t<=2.99){
       assert.equal(p.charge,1)
       assert.ok(p.gripY>300&&p.gripZ<0,'draw the hands back over the crown')
       assert.ok(p.lean<-.3&&p.nod>0,'open the chest and spot the landing')
@@ -206,22 +208,24 @@ test('sweep and standing cleave stay grounded, leap follows a single ballistic a
       assert.ok(Math.min(p.hL,p.hR)>=lift-1e-6)
       assert.ok(Math.abs(p.y-combo.extension-lift)<1e-6)
     }else assert.ok(Math.min(p.hL,p.hR)<1e-6)
-    if(frame===159)assert.ok(p.hL<1e-6&&p.hR>30,'staggered touchdown')
+    if(frame===197)assert.ok(p.hL<1e-6&&p.hR>20,'staggered touchdown')
     maxSlide=Math.max(maxSlide,p.slide)
     peak=Math.max(peak,lift)
+    minTurn=Math.min(minTurn,p.turn)
+    maxSpacing=Math.max(maxSpacing,p.spacing)
   }
-  assert.ok(maxSlide>500&&peak>340)
+  assert.ok(maxSlide>500&&peak>340&&minTurn<-6.25&&maxSpacing>120)
   for(const name in last)assert.ok(Math.abs(loco.value[name]-last[name])<1e-6,name+' does not loop')
 })
 
 test('a retarget in the jumping strike waits for the landing cushion',()=>{
   for(const target of actions.filter(a=>a!=='swing')){
     const loco=new Locomotion('swing'),control=new Locomotion('swing')
-    for(let i=1;i<=168;i++){
-      if(i===133)loco.play('stand')
-      if(i===141)loco.play(target)
+    for(let i=1;i<=207;i++){
+      if(i===171)loco.play('stand')
+      if(i===181)loco.play(target)
       const a=loco.step(1/60),b=control.step(1/60)
-      if(i<=167)assert.deepEqual(a,b)
+      if(i<=206)assert.deepEqual(a,b)
     }
     assert.ok(loco.fade.wait<=0)
     for(let i=0;i<36;i++)loco.step(1/60)
@@ -229,15 +233,15 @@ test('a retarget in the jumping strike waits for the landing cushion',()=>{
   }
 })
 
-test('interrupting a strike or its recovery preserves velocity and grip limits',()=>{
-  for(const t of [.32,.47,.71,.80,1.31,1.52,1.60,1.78,2.87,3.03,3.31]){
+test('interrupting a strike or its recovery preserves velocity, spin heading and grip limits',()=>{
+  for(const t of [.26,.38,.68,1.02,1.12,1.32,1.72,2.15,2.24,2.42,3.50,3.70,3.90]){
     for(const target of actions.filter(a=>a!=='swing')){
       const loco=new Locomotion('swing')
       for(let i=0;i<Math.round(240*t);i++)loco.step(1/240)
       const before={...loco.value},speed={...loco.velocity}
       loco.play(target)
       const dt=1e-7,next=loco.step(dt)
-      for(const name of ['out','hook','staff','slide','forward','reach','raise','lean','twist','y',
+      for(const name of ['out','hook','staff','slide','spacing','turn','forward','reach','raise','lean','twist','y',
         'twoHand','guide','charge','gripX','gripY','gripZ']){
         const derivative=(next[name]-before[name])/dt
         assert.ok(Math.abs(derivative-speed[name])<.01+.001*Math.abs(speed[name]),`${target} at ${t} ${name} changed speed ${speed[name]} -> ${derivative}`)
@@ -245,6 +249,9 @@ test('interrupting a strike or its recovery preserves velocity and grip limits',
       while(loco.fade){
         const {slide}=loco.step(1/60)
         assert.ok(slide>=0&&slide<=535,'grip ran into a brass stop')
+      }
+      if(Math.abs(t-combo.sweep)<1e-6){
+        assert.ok(Math.abs(loco.value.turn+Math.PI*2)<1e-4,'stage-1 exit must not unwind -2π spin')
       }
     }
   }

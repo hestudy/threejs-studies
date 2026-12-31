@@ -258,9 +258,9 @@ function twoBone(first,second,origin,target,pole,upper,lower){
 function localRotation(bone,parent,rotation){
   bone.quaternion.copy(parent).invert().multiply(rotation)
 }
-// Reuse all IK working frames. A stance correction and a shoulder solve
-// share the same scratch limb once the knee rotations have been committed.
-function articulation(j,tread,grip){
+// Solve in model space relative to the right shoulder. Derive the rear
+// grip from the *solved* left wrist and the floor-corrected shaft.
+function articulation(root,j,tread,grip){
   const body=Q(),waist=Q(),trunk=Q(),neck=Q(),upper=Q(),lower=Q(),tmp=Q(),handle=Q()
   const pole=V(),first=V(),second=V(),hinge=V(),lateral=V(),origin=V(),targetL=V()
   const offsetL=V(),up=V(),probe=V(),socket=V(-42,-23,-8),inverseGrip=grip.rest.clone().invert()
@@ -287,12 +287,15 @@ function articulation(j,tread,grip){
     shape[2]=ready*curl*curl
     j.forearmR.quaternion.identity()
     if(w<=0)return
+    const spacing=p.spacing??handSpacing
     shaft.set(0,1,0).applyQuaternion(handle)
     rear.copy(socket).negate().applyQuaternion(handle).add(first).add(second)
-      .add(shoulders).addScaledVector(shaft,-handSpacing)
+      .add(shoulders).addScaledVector(shaft,-spacing)
     // Face the palm in towards the wood, with the ulna outside the
-    // return path. The contact frame follows the lever through the apex.
-    pole.set(-1,-.65+.82*p.charge,-.18+.39*p.charge)
+    // return path. Lowering the non-charged elbow pole slightly (-0.92)
+    // raises the (-rear + 355*pole) antipode above the level horizontal
+    // sweep plane while keeping the wrist aligned with the posterior forearm.
+    pole.set(-1,-.92+1.09*p.charge,-.18+.39*p.charge)
     radial.copy(rear).negate().addScaledVector(pole,355).projectOnPlane(shaft).normalize()
     tangent.crossVectors(radial,shaft)
     palmR.setFromRotationMatrix(handFrame.makeBasis(radial,shaft,tangent)).multiply(socketRoll)
@@ -320,6 +323,7 @@ function articulation(j,tread,grip){
   }
   const targets=sides.map(([id,s])=>({hip:j['hip'+id],id,s,offset:V(),target:V(),pitch:0,bend:0}))
   return function articulate(p){
+    root.rotation.y=p.turn||0
     const pelvis=j.pelvis.position
     turn(body,p.pelvisPitch,p.yaw,p.bank)
     j.pelvis.quaternion.copy(body)
@@ -433,7 +437,7 @@ export function riggedCharacter(m,action='stand',wind=new WindSimulation('calm')
   const {joints,skin}=skeleton(root)
   const tread=legs(root,m,joints,skin),grip=arms(root,m,joints,skin)
   const costume=clothes(root,m,joints)
-  const articulate=articulation(joints,tread,grip)
+  const articulate=articulation(root,joints,tread,grip)
   const motion=new Locomotion(action)
   const trail=staffTrail(root,grip.rod)
   const simulate=actionPhysics(root,m,joints,costume,wind)

@@ -6,7 +6,7 @@ import {strikePoint} from './prop.js'
 // One short strip on the outer third of the lever. Store fixed-tick samples
 // in world space: the old end must stay behind when the pivot comes around.
 export function staffTrail(root,rod){
-  const count=14,geo=new T.BufferGeometry(),indices=[]
+  const count=24,geo=new T.BufferGeometry(),indices=[]
   const samples=Array.from({length:count},()=>({tip:V(),inner:V(),power:0}))
   const position=new T.BufferAttribute(new Float32Array(count*6),3).setUsage(T.DynamicDrawUsage)
   const uv=new T.BufferAttribute(new Float32Array(count*4),2)
@@ -65,7 +65,8 @@ export function staffTrail(root,rod){
     sample.inner.set(0,712,0).applyMatrix4(rod.matrixWorld)
     const scale=rod.matrixWorld.getMaxScaleOnAxis()
     const speed=dt>0?sample.tip.distanceTo(previous.tip)/(dt*scale):0
-    sample.power=smooth((speed-1350)/4400)*smooth((p.slide-125)/115)
+    const strikeGain=.42+.58*Math.min(1,p.strike*1.15)
+    sample.power=smooth((speed-1350)/4400)*smooth((p.slide-125)/115)*strikeGain
     glow=Math.max(sample.power,glow*.78,1.42*p.strike)
     if(age===count)glow=0
     light.intensity=baseLight*(1+1.9*glow)

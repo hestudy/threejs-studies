@@ -77,7 +77,7 @@ try{
     ],{stdio:['pipe','ignore','pipe']})
     let ffErr=''
     ff.stderr.on('data',d=>{ffErr+=d.toString()})
-    const totalFrames=actions?432:180
+    const totalFrames=actions?450:180
     for(let i=0;i<totalFrames;i++){
       // Timeline (6s @ 30fps): 0..1.2s Calm gravity settle -> 1.2..2.6s Breeze -> 2.6..4.4s Gale + Gust -> 4.4..6.0s Calm gravity return
       const sec=i/30

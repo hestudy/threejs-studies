@@ -172,7 +172,7 @@ test('the animated grip stays on the shaft and the thumb stays off the four-fing
           }
         }
         if(motion.value.twoHand===1){
-          const rear=height-handSpacing
+          const rear=height-(motion.value.spacing??handSpacing)
           assert.ok(rear>140,'rear grip on brass stop')
           for(const {point,i} of pads){
             right.getVertexPosition(i,v).applyMatrix4(local)
@@ -193,25 +193,27 @@ test('the animated grip stays on the shaft and the thumb stays off the four-fing
   }
 })
 
-test('ending on the cleave opens the rear hand before the staff rolls upright',()=>{
+test('ending on stage 1 or stage 2 opens the rear hand before the staff rolls upright',()=>{
   const {root,joints,motion,step,play}=riggedCharacter(m)
   const rod=root.getObjectByName('Starlight • traveller’s crook')
   const local=new T.Matrix4(),head=V(),nearest=V(),axis=new T.Line3(V(),V(0,990,0))
-  for(const target of ['stand','walk','run']){
-    play('swing')
-    step(combo.cleave,false)
-    const roll=joints.forearmR.quaternion.clone()
-    play(target)
-    for(let i=0;i<28;i++){
-      step(1/60,false)
-      root.updateMatrixWorld(true)
-      assert.ok(roll.angleTo(joints.forearmR.quaternion)<.5,target+' rear wrist reversal')
-      roll.copy(joints.forearmR.quaternion)
-      local.copy(rod.matrixWorld).invert()
-      head.setFromMatrixPosition(joints.head.matrixWorld).applyMatrix4(local)
-      axis.closestPointToPoint(head,true,nearest)
-      assert.ok(head.distanceTo(nearest)>142,target+' shaft crossed the head')
+  for(const gate of [combo.sweep,combo.cleave]){
+    for(const target of ['stand','walk','run']){
+      play('swing')
+      step(gate,false)
+      const roll=joints.forearmR.quaternion.clone()
+      play(target)
+      for(let i=0;i<28;i++){
+        step(1/60,false)
+        root.updateMatrixWorld(true)
+        assert.ok(roll.angleTo(joints.forearmR.quaternion)<.5,target+' rear wrist reversal at '+gate)
+        roll.copy(joints.forearmR.quaternion)
+        local.copy(rod.matrixWorld).invert()
+        head.setFromMatrixPosition(joints.head.matrixWorld).applyMatrix4(local)
+        axis.closestPointToPoint(head,true,nearest)
+        assert.ok(head.distanceTo(nearest)>142,target+' shaft crossed the head at '+gate)
+      }
+      assert.equal(motion.value.twoHand,0)
     }
-    assert.equal(motion.value.twoHand,0)
   }
 })

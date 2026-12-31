@@ -272,7 +272,7 @@ export function mantleSolver(mantle,m){
     }
   }
   return (state,dt)=>{
-    const {pose,frames,points,chest,flow,wind,skirtOuter}=state
+    const {pose,frames,points,chest,flow,wind,skirtOuter,spin=0}=state
     socketFrame(cloth,frames.chest,729)
     for(const c of armCapsules)c.set(points)
     for(const c of thighCapsules)c.set(points)
@@ -280,6 +280,7 @@ export function mantleSolver(mantle,m){
     handTip.tipR.lerpVectors(points.wristR,points.fingersR,1.75)
     handR.set(handTip);bodyGuard.set(points);neckGuard.set(points)
     const yaw=pose.twist,cy=cos(yaw),sy=sin(yaw)
+    const spinCent=tanh((spin/7.8)**2),spinSwirl=tanh(spin/6.8)
     const slip=flow**.84
     const liftArm=smooth((pose.arm-.34)/1.06)
     const body=points.chest
@@ -289,7 +290,7 @@ export function mantleSolver(mantle,m){
     // gores. A rotating thorax should not tow the whole hem rigidly.
     armL.step(tanh((chest.velocity.z-state.elbowL.velocity.z)/600),dt)
     armR.step(tanh((chest.velocity.z-state.elbowR.velocity.z)/600),dt)
-    roll.step(yaw,dt)
+    roll.step(yaw+.38*spinSwirl,dt)
 
     // Solve the supporting velvet against the body, sleeves, skirt and floor.
     {
@@ -300,13 +301,13 @@ export function mantleSolver(mantle,m){
         const carry=smooth(pose.slide/330)
         const drift=sat(.77*breeze.drift.x+.27*wind.gustEnergy)
         const pool=pose.fold**2
-        const pressure=(1-.9*pool)*(.20*drift+.61*slip+.31*ram)
+        const pressure=(1-.9*pool)*(.20*drift+.61*slip+.31*ram+.26*spinCent)
         const breathing=.004*pose.ribs
         const current=wind.time*11.5
-        const amplitude=.17*(slip+.28*abs(free))+.04*breeze.waveAmp.x
-        const spread=1+.115*slip+.072*free+.042*drift-.1*pool
+        const amplitude=.17*(slip+.28*abs(free)+.24*spinCent)+.04*breeze.waveAmp.x
+        const spread=1+.115*slip+.072*free+.042*drift+.065*spinCent-.1*pool
         const sweepBack=smooth(pose.charge/.84)
-        const sway=32*swing+19*breeze.cross.x+24*cross
+        const sway=32*swing+19*breeze.cross.x+24*cross+14*spinSwirl
         for(const row of rows){
           const h=row.h
           row.left=armL.at(h);row.right=armR.at(h)
@@ -362,22 +363,23 @@ export function mantleSolver(mantle,m){
             // Real velvet flattens softly as it pools onto stone so deep troughs never dip below floor lining.
             const floorFlat=.32+.68*smooth((y-18)/55)
             const flute=folds*17*t**1.36*floorFlat
-            const x=mix(startX,xEnd,width)+sway*t*t+flute*sin(s*1.66)+pooled+z*lag*.38
-            const clearance=smooth((-s-.21)/.64)*smooth(t/.51)
-            const behind=max(0,body.z-points.wristR.z+22)
-            const aft=z-flute*cos(1.5*s)-42*pose.fold*sin(PI*t)-x*lag*.38
-              -clearance*behind*(1-.84*slip)
+          const lagVal=lag+.20*spinSwirl*(1-t*.35)
+          const x=mix(startX,xEnd,width)+sway*t*t+flute*sin(s*1.66)+pooled+z*lagVal*.38
+          const clearance=smooth((-s-.21)/.64)*smooth(t/.51)
+          const behind=max(0,body.z-points.wristR.z+22)
+          const aft=z-flute*cos(1.5*s)-42*pose.fold*sin(PI*t)-x*lagVal*.38
+            -clearance*behind*(1-.84*slip)
             let px=body.x+cy*x+sy*aft,py=y,pz=body.z-sy*x+cy*aft
             if(py<36)py+=5*(.55+.45*sin(9*s+10*t))*smooth((36-py)/20)*smooth((t-.75)/.25)
             contact.set(px,py,pz)
-            if(contact.y<body.y+105)bodyGuard.project(contact)
-            if(contact.y>body.y-80)neckGuard.project(contact)
+            if(contact.y<body.y+112)bodyGuard.project(contact)
+            if(contact.y>body.y-80)neckGuard.project(contact,2.5*pose.charge)
             if(contact.y>body.y-460&&contact.y<body.y+135+230*pose.charge){
               for(const cap of armCapsules)cap.project(contact)
               handR.project(contact)
               // When the arm rises towards the ear it can press the
               // collar back into the neck. Restore the lining allowance.
-              if(contact.y>body.y-12)neckGuard.project(contact)
+              if(contact.y>body.y-12)neckGuard.project(contact,2.5*pose.charge)
               if(pose.charge>0)for(const cap of armCapsules)cap.project(contact,8*pose.charge)
             }
             for(const cap of thighCapsules)cap.project(contact)
@@ -559,7 +561,8 @@ export function robeSolver(tiers){
   }
   const normal=V(),force=V(),contact=V()
   return (state,dt)=>{
-    const {pose,points,pelvis,wind,flow}=state
+    const {pose,points,pelvis,wind,flow,spin=0}=state
+    const spinCent=tanh((spin/7.5)**2),spinSwirl=tanh(spin/7.2)
     for(const leg of legsLow)leg.set(points)
     for(const leg of legsHigh)leg.set(points)
     armLow.set(points);armHigh.set(points)
@@ -569,7 +572,7 @@ export function robeSolver(tiers){
     // leap. The knee pushes the near pleats first, then the free linen.
     kickL.step(tanh((state.kneeL.velocity.z-state.hipL.velocity.z)/780),dt)
     kickR.step(tanh((state.kneeR.velocity.z-state.hipR.velocity.z)/780),dt)
-    hips.step(pose.bank+.4*pose.yaw,dt)
+    hips.step(pose.bank+.4*pose.yaw+.20*spinSwirl,dt)
     const constrain=state.constrainArm
     // Solve both spring responses first so the overlapping upper zone of the lower
     // underskirt never exceeds the outer upper tunic's flare angle (smooth analytical separation).
@@ -610,7 +613,7 @@ export function robeSolver(tiers){
           // and lower exposed hem never out-lifts upper tunic during rapid airborne drops.
           const layerOffset=light?-.09+.03*exposedLower:.068
           const flare=t*(.12*bounce+.072*trail+.12*pulse+wave+.048*layer.drift.x*back
-            +flow*.13*back+(light?.55:.79)*pocket)+r*layerOffset
+            +flow*.13*back+(light?.55:.79)*pocket+(light?.13:.21)*spinCent)+r*layerOffset
             +h*(.12*kick*front+.087*windward+.005*pose.ribs)
           const curl=light?.094*smooth((411-y)/52)*abs(free):0
           const angle=max(-.068,min(1.84,r*knee+flare*(1-.63*knee)-curl))

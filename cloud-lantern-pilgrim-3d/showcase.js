@@ -118,7 +118,7 @@ export function showcase(m,wind,initial,reel){
   const play=name=>{rig.play(name);sync()}
   sync();update()
   const label=document.querySelector('header small'),original=label.textContent
-  const titles=['','01 / 03　横扫','02 / 03　竖劈','03 / 03　跳劈']
+  const titles=['','01 / 03　旋风平扫','02 / 03　回风反扫','03 / 03　腾空劈山']
   let elapsed=0,cue=-1,stage=0
   function showStage(visible=true){
     const current=visible?rig.motion.stage:0

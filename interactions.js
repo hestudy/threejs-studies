@@ -752,11 +752,14 @@ export function createRiceInteraction({ scene, getHeight, road, bank, wind }) {
       ) {
         const tipGround = getHeight(staffTipX, staffTipZ);
         const relTipY = staffTipY - tipGround;
-        if (relTipY >= -0.05 && relTipY <= 1.52 && staffTipSpeed > 0.85) {
+        if (relTipY >= -0.05 && relTipY <= 1.88 && staffTipSpeed > 0.85) {
           const tLen = Math.hypot(staffTipVx, staffTipVz);
           const tvx = tLen > 0.08 ? staffTipVx / tLen : mdx;
           const tvz = tLen > 0.08 ? staffTipVz / tLen : mdz;
-          const sweepEnergy = clamp(staffTipSpeed / 4.2, 0.42, 1.38);
+          // Direct low horizontal sweep parts stalks strongly; slightly elevated
+          // 360° spin return fans a softer aerodynamic vortex ring all around Pilgrim.
+          const heightAtten = 1 - 0.44 * smooth01((relTipY - 1.34) / 0.56);
+          const sweepEnergy = clamp((staffTipSpeed / 4.2) * heightAtten, 0.34, 1.38);
           // At full extension the lantern can cross a metre between
           // rendered frames. Fill the sweep instead of leaving isolated dots.
           const steps = Math.min(6, Math.ceil(tLen * dt / 0.27));
@@ -1379,12 +1382,14 @@ export function createWaterEffects({ scene, getHeight, river }) {
       const tz = crossesWater ? actorState.staffWaterZ : actorState.staffTipZ;
       const tSpd = actorState.staffTipSpeed || 0;
       const bedY = getHeight(tx, tz);
-      if (bedY < -0.025 && (crossesWater || (ty <= 0.08 && ty >= bedY - 0.08)) && tSpd > 2.1) {
-        staffSplashCooldown = 0.11;
-        const energy = clamp(tSpd * 0.17, 0.52, 1.25);
-        emitWavePacket(tx, tz, clamp(0.45 + tSpd * 0.12, 0.45, 1.15));
+      const lowAirVortex = actorState.wadeDepth > 0.03 && ty <= 1.15 && tSpd > 3.8;
+      if (bedY < -0.025 && (crossesWater || (ty <= 0.08 && ty >= bedY - 0.08) || lowAirVortex) && tSpd > 2.1) {
+        staffSplashCooldown = lowAirVortex && !crossesWater ? 0.16 : 0.11;
+        const atten = lowAirVortex && !crossesWater ? 0.62 : 1.0;
+        const energy = clamp(tSpd * 0.17 * atten, 0.42, 1.25);
+        emitWavePacket(tx, tz, clamp((0.45 + tSpd * 0.12) * atten, 0.36, 1.15));
         const bias = Math.min(1, 5 / tSpd);
-        spawnSplash(tx, tz, tSpd > 4.2 ? 12 : 5, energy, 0.03,
+        spawnSplash(tx, tz, lowAirVortex && !crossesWater ? 5 : tSpd > 4.2 ? 12 : 5, energy, 0.03,
           (actorState.staffTipVx || 0) * bias, (actorState.staffTipVz || 0) * bias);
       }
     }

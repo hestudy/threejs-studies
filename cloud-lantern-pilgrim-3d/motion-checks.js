@@ -78,8 +78,8 @@ export function checkMotion({root,joints,wind,motion,play,step}){
   const hairCheck=maskProbe(mask,hair)
   const v=V(),inv=new T.Matrix4(),local=new T.Matrix4()
   const shaft=segment(),lamp=staff.getObjectByName('Starlight • crystal candle lantern')
-  const lampCenter=V(),butt=V(),socket=V(),tip=V()
-  const sweep=new T.Box3(),cleave=new T.Box3(),slam=new T.Box3()
+  const lampCenter=V(),butt=V(),socket=V(),tip=V(),worldTip=V(),upAxis=new T.Vector3(0,1,0)
+  const sweep=new T.Box3(),reverseSweep=new T.Box3(),whirl1=new T.Box3(),whirl2=new T.Box3(),slam=new T.Box3()
   const ferrule=[],strikingEnd=[]
   staff.getObjectByName('Walnut & burnished brass').traverse(o=>{
     if(o.material?.name!=='brass')return
@@ -137,15 +137,18 @@ export function checkMotion({root,joints,wind,motion,play,step}){
       lampCenter.setFromMatrixPosition(lamp.matrixWorld).applyMatrix4(inv)
       result.shaftHead=Math.min(result.shaftHead,Math.sqrt(shaft.distanceSq(points.head)))
       tip.fromArray(strikePoint).applyMatrix4(local)
+      worldTip.copy(tip).applyAxisAngle(upAxis,root.rotation.y)
       const t=motion.swingTime
-      if(t>=.24&&t<=.69)sweep.expandByPoint(tip)
-      if(motion.stage===2)cleave.expandByPoint(tip)
+      if(t>=.28&&t<=.54)sweep.expandByPoint(worldTip)
+      if(motion.stage===1)whirl1.expandByPoint(worldTip)
+      if(t>=1.12&&t<=1.40)reverseSweep.expandByPoint(worldTip)
+      if(motion.stage===2)whirl2.expandByPoint(worldTip)
       if(motion.stage===3)slam.expandByPoint(tip)
       if(t>=combo.release&&t<=combo.touch){
         const target=combo.extension+slamFlight(t)
         check(Math.abs(points.pelvis.y-target)<.002,'leg IK shortened ballistic arc')
       }
-      if(t>=2.22&&t<=2.37){
+      if(t>=2.85&&t<=3.00){
         const {wristL,wristR,elbowL,elbowR,head}=points
         check(Math.min(wristL.y,wristR.y)>head.y+175,'hands below the crown')
         check(elbowL.x>head.x+65&&elbowR.x<head.x-65,'elbows crossed the face')
@@ -416,8 +419,10 @@ export function checkMotion({root,joints,wind,motion,play,step}){
     check(name==='jump'?rise>350:name==='swing'?rise>320:name==='run'?rise>20:rise<.002,'unexpected flight height '+rise)
     check(swing>.001,'inactive lantern')
   }
-  check(sweep.min.x< -1000&&sweep.max.x>1000&&sweep.max.y-sweep.min.y<300,'short or tilted sweep')
-  check(cleave.max.y>1700&&cleave.min.y<100,'incomplete standing cleave')
+  check(sweep.min.x< -800&&sweep.max.x>550&&sweep.max.z>1150&&sweep.max.y-sweep.min.y<460,'short or tilted stage-1 sweep')
+  check(reverseSweep.min.x< -600&&reverseSweep.max.x>800&&reverseSweep.max.z>1150&&reverseSweep.max.y-reverseSweep.min.y<420,'short or tilted stage-2 reverse sweep')
+  check(whirl1.min.x< -1000&&whirl1.max.x>900&&whirl1.min.z< -950&&whirl1.max.z>1100,'incomplete stage-1 360 spin arc')
+  check(whirl2.min.x< -880&&whirl2.max.x>950&&whirl2.min.z< -900&&whirl2.max.z>1100,'incomplete stage-2 360 spin arc')
   check(slam.max.y>2040&&slam.min.y<100,'incomplete leaping cleave')
   // Let the last gust decay in crouch, then check the *direction* of both tassels
   // and the braid relative to the ground, independent of chest or head tilt.

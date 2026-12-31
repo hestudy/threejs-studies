@@ -255,7 +255,7 @@ function subjectHeight(){
     if(fixed)return 2200
     const t=live.rig.motion.swingTime
     const ramp=(a,b)=>T.MathUtils.smoothstep(t,a,b)
-    return 1290+550*ramp(.5,.89)+440*ramp(1.54,1.97)-990*ramp(2.43,2.98)
+    return 1290+240*ramp(.35,.75)+750*ramp(2.15,2.62)-990*ramp(3.06,3.62)
   }
   return {jump:1680,crouch:914,stand:1150,walk:1150,run:1200}[live.rig.motion.action]
 }

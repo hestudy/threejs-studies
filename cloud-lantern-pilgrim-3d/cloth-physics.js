@@ -123,9 +123,13 @@ function hairSolver(mane){
   mane.add(...bones)
   const fast=response(37,.4,.63),soft=response(24,.47,.48)
   return (state,dt)=>{
-    const {head,wind,headDown,frames}=state
+    const {head,wind,headDown,frames,spin:bodySpin=0}=state
     const outer=fast(head,state,dt),inner=soft(head,state,dt)
     const inv=spin(frames.head,dt,omega,alpha)
+    if(bodySpin){
+      const cappedSpin=Math.max(-6.8,Math.min(6.8,bodySpin))
+      omega.add(scratch.set(0,cappedSpin,0).applyQuaternion(inv))
+    }
     inertia.copy(head.acceleration).applyQuaternion(inv)
     flow.copy(head.relative).applyQuaternion(inv)
     toCollar.copy(frames.chest).invert().multiply(frames.head)
@@ -213,14 +217,16 @@ function pendulum(root,obj){
     }
     pos.copy(obj.position).applyMatrix4(local)
     const {acceleration:a,velocity:v,relative}=socket(pos,dt,state.airflow)
-    const {flow,wind,gait,air,impact}=state
+    const {flow,wind,gait,air,impact,spin:bodySpin=0}=state
+    const spinCent=.16*tanh((bodySpin/8)**2)
     const load=1+.39*tanh(a.y/gravity)+.25*tanh(v.y/800)
     const draft=.69*flow+.12*wind.windLevel+.19*wind.gustEnergy+.32*tanh(-relative.z)
     const k=lamp?.24:gold?.56:braid?.59:.45
-    const back=z((k*draft+.39*tanh(a.z/5200)+.17*gait-.54*impact
+    const back=z((k*draft+.39*tanh(a.z/5200)+.17*gait-.54*impact+(braid?spinCent:0)
       +air*(.58-.65*tanh(v.y/810)))/load,dt)
     const spread=(braid?.39:gold?.02:.2)*air*(1-tanh(v.y/900))
-    const side=x((-.24*tanh(a.x/3900)+.08*wind.crossLevel+.17*tanh(relative.x)+.11*gait-(lamp?0:(gold?.08:.23)*draft+spread))/load,dt)
+    const spinLag=.19*tanh(bodySpin/7.5)
+    const side=x((-.24*tanh(a.x/3900)+.08*wind.crossLevel+.17*tanh(relative.x)+.11*gait+spinLag-(lamp?0:(gold?.08:.23)*draft+spread))/load,dt)
     q.setFromRotationMatrix(local).invert()
     dir.set(side,-1,-back).normalize()
     if(gold){
@@ -268,19 +274,23 @@ export function actionPhysics(root,m,j,clothes,wind){
   }
   for(const id of ['head','chest','spine','pelvis','elbowL','elbowR','wristL','wristR','kneeL','kneeR','hipL','hipR'])probes[id]=sensor()
   const arm=armEnvelope(points)
-  const state={wind,points,frames,headDown:V(),flow:0,airflow:V(),constrainArm:arm}
+  const state={wind,points,frames,headDown:V(),flow:0,spin:0,airflow:V(),constrainArm:arm}
   const invHead=new T.Matrix4()
-  const smoothFlow=spring(13,.81)
-  let fallSpeed=0,shock=0
+  const smoothFlow=spring(13,.81),smoothSpin=spring(20,.76)
+  let fallSpeed=0,shock=0,lastTurn=null
   return (p,dt,display)=>{
     state.display=display
     wind.step(dt)
+    const turnNow=p.turn||0
+    const rawSpin=dt>0&&lastTurn!==null?Math.max(-13,Math.min(13,(turnNow-lastTurn)/dt)):0
+    lastTurn=turnNow
+    state.spin=smoothSpin(rawSpin,dt)
     // Joints are in parent-first order. Leave the scene's world matrices
     // untouched, even when five differently scaled rigs share a single plate.
     // The gait is in place. Add the missing forward transport to the
     // measured socket velocity when forming v_air - v_socket.
     state.flow=sat(smoothFlow(p.slip,dt))
-    state.airflow.set(370*wind.crossLevel+135*wind.windLevel*sin(wind.dirAngle),
+    state.airflow.set(370*wind.crossLevel+135*wind.windLevel*sin(wind.dirAngle)+165*tanh(state.spin/7.5),
       60*wind.gustEnergy,-1320*state.flow-390*wind.windLevel)
     for(const id of ids){
       const bone=j[id]
