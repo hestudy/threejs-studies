@@ -174,6 +174,7 @@ function layout(){
   stage=group(scene,'Exhibition')
   actors=[];wings=[];motesList=[];windMorphs=[];anchors=[];pendulums=[];flames=[]
   const acting=view==='actions'
+  live?.showStage(acting)
   document.body.classList.toggle('acting',acting)
   document.body.classList.toggle('reel',acting&&reel)
   sheets=['action-physics','actions-sheet','character','prop','details','wind-study','hands'].includes(view)
@@ -182,7 +183,7 @@ function layout(){
   if(acting){
     live??=showcase(m,windSim,query.get('action'),reel)
     stage.add(live.actor)
-    actionHeight=subjectHeight()
+    actionHeight=subjectHeight();actionWidth=subjectWidth()
   }else if(moments()){
     plate??=group(null,'Five actions')
     if(!plate.children.length)showPlate(plate,m,moments())
@@ -249,17 +250,26 @@ function layout(){
 // Reframe on action changes without resetting the user's zoom or orbit.
 function subjectHeight(){
   // A retargeted leap still needs its overhead room until touchdown.
-  if(live.rig.motion.fade?.wait>0)return 1680
+  if(live.rig.motion.fade?.wait>0)return live.rig.motion.fade.from==='swing'?2200:1680
+  if(live.rig.motion.action==='swing'){
+    if(fixed)return 2200
+    const t=live.rig.motion.swingTime
+    const ramp=(a,b)=>T.MathUtils.smoothstep(t,a,b)
+    return 1290+550*ramp(.5,.89)+440*ramp(1.54,1.97)-990*ramp(2.43,2.98)
+  }
   return {jump:1680,crouch:914,stand:1150,walk:1150,run:1200}[live.rig.motion.action]
 }
-let actionHeight
+let actionHeight,actionWidth
+function subjectWidth(){
+  return live.rig.motion.action==='swing'?2870:1380+100*T.MathUtils.smoothstep(subjectHeight(),1200,1680)
+}
 function framing(){
   if(reel)return {span:1440,center:575}
-  if(fixed)return {span:actionHeight+280,center:actionHeight/2}
+  if(fixed)return {span:Math.max(actionHeight+280,actionWidth*innerHeight/innerWidth),center:actionHeight/2}
   const top=innerWidth<=800?143:96
-  const bottom=innerWidth<=800?161:145
+  const bottom=innerWidth<=800?161:145+16*T.MathUtils.smoothstep(actionWidth,1450,2870)
   const span=Math.max((actionHeight+88)*innerHeight/Math.max(innerHeight*.46,innerHeight-top-bottom),
-    (1380+100*T.MathUtils.smoothstep(actionHeight,1200,1680))*innerHeight/innerWidth)
+    actionWidth*innerHeight/innerWidth)
   return {span,center:actionHeight/2+(top-bottom)*.5*span/innerHeight}
 }
 function resize(){
@@ -280,9 +290,10 @@ function select(name){
 function applySimulation(dt,seconds,staticMode=false){
   if(view==='actions'){
     live.step(dt)
-    if(!fixed&&Math.abs(actionHeight-subjectHeight())>.01){
+    if(!fixed&&(Math.abs(actionHeight-subjectHeight())>.01||Math.abs(actionWidth-subjectWidth())>.01)){
       const old=framing().center
       actionHeight+=(subjectHeight()-actionHeight)*(1-Math.exp(-dt*6))
+      actionWidth+=(subjectWidth()-actionWidth)*(1-Math.exp(-dt*12))
       const {span,center}=framing(),delta=center-old
       camera.position.y+=delta;controls.target.y+=delta
       camera.top=span/2;camera.bottom=-span/2
@@ -380,10 +391,11 @@ if(fixed){
       time+=dt
       const ease=(a,b)=>.5-.5*cos(PI*T.MathUtils.clamp((time-a)/(b-a),0,1))
       const air=ease(6.62,7.29)-ease(7.62,8.41),low=ease(8.8,9.68)
-      const focus=575+234*air-134*low
-      camera.zoom=1440/(1440+512*air-241*low)
+      const attack=ease(10.65,11.31)
+      const focus=575+234*air-134*low+645*attack
+      camera.zoom=1440/(1440+512*air-241*low+1280*attack)
       controls.target.y=focus;camera.position.y=focus+491
-      live.actor.rotation.y=.82+.22*ease(1.3,5.85)-.167*ease(7.6,10.8)
+      live.actor.rotation.y=.82+.22*ease(1.3,5.85)-.167*ease(7.6,10.8)-.5*attack
       camera.updateProjectionMatrix()
       controls.update()
     }
@@ -418,7 +430,7 @@ if(fixed){
     setTimeout(()=>btn.setAttribute('aria-pressed','false'),340)
   }
   addEventListener('keydown',e=>{
-    if(view==='actions'&&!e.repeat&&!e.altKey&&!e.metaKey&&!e.ctrlKey&&/^[1-5]$/.test(e.key)){
+    if(view==='actions'&&!e.repeat&&!e.altKey&&!e.metaKey&&!e.ctrlKey&&/^[1-6]$/.test(e.key)){
       live.play(actions[Number(e.key)-1])
     }
     if(e.code==='Space'&&!e.repeat&&document.activeElement?.tagName!=='BUTTON'){

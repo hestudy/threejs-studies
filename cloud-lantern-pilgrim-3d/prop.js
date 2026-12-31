@@ -5,9 +5,9 @@ import {halo,random} from './materials.js'
 function turned(parent,mat,rings,sides=56){
   return loft(parent,mat,rings.map(([y,r])=>[y,r,r]),null,sides,4)
 }
-function band(parent,m,y,scale=1){
+function band(parent,m,y,scale=1,height=scale){
   const g=group(parent,'Double-beaded ferrule',0,y)
-  g.scale.setScalar(scale)
+  g.scale.set(scale,height,scale)
   turned(g,m.brass,[[-21,12],[-20,16],[-18,17.5],[-15,16],[-7,17],[-3,18],[0,19.3],[3,18],[7,17],[15,16],[18,17.5],[20,16],[21,12]])
   for(const k of [-16,0,16]){
     turned(g,m.edge,[[k-1,k===0?18:16],[k,k===0?19.7:17],[k+1,k===0?18:16]])
@@ -92,19 +92,26 @@ export function lantern(m,{top=false}={}){
   }
   return g
 }
+// Shared by the brass sweep, the floor support solver and impact probes.
+export const strikePoint=[121,1116,0]
+export const crookPath=[[0,934,0,19],[0,981,0,19],[9,1025,0,18],[31,1061,0,17],[66,1092,0,15.5],[107,1109,0,14.8],[149,1111,0,13.4],[179,1100,0,12.5],[200,1078,0,11.8],[204,1053,0,11.5],[194,1031,0,10.3],[174,1021,0,9],[156,1025,0,7],[154,1037,0,6.4],[164,1041,0,5],[167,1034,0,1]]
+
 export function staff(m,{angle=0}={}){
   const g=group(null,'Starlight • traveller’s crook')
   const pole=group(g,'Walnut & burnished brass')
-  turned(pole,m.wood,[[58,.1],[65,12.5],[315,12.8],[600,13],[861,13.4],[874,11]])
-  band(pole,m,328);band(pole,m,612)
+  // A cylindrical hand track, flanked by the two raised brass stops.
+  // Every section from the power grip to the walking grip has the same
+  // facets, so sliding never drives the knuckles through a collar.
+  turned(pole,m.wood,[[58,.1],[65,13.2],[132,13.2],[216,13.2],[345,13.2],
+    [486,13.2],[615,13.2],[742,13.2],[820,13.2],[861,13.2],[874,11]])
+  band(pole,m,104,1,.56);band(pole,m,812)
   // Ribbed, tapered ground ferrule
   loft(pole,m.brass,[[0,.1,.1],[8,3,3],[42,12,12],[66,16.8,16.8],[71,15,15],[79,15,15],[88,16,16],[90,12,12]],
     ([x,y,z],a,t)=>[x*(1+.024*cos(10*a)),y,z*(1+.024*cos(10*a))],60)
   for(const k of [68,86])turned(pole,m.edge,[[k-2,15],[k,17.3],[k+2,15]])
   band(pole,m,860,.83)
   turned(pole,m.brass,[[867,13],[884,17],[904,20],[947,19.6],[962,18.7],[977,17.2]])
-  const path=[[0,934,0,19],[0,981,0,19],[9,1025,0,18],[31,1061,0,17],[66,1092,0,15.5],[107,1109,0,14.8],[149,1111,0,13.4],[179,1100,0,12.5],[200,1078,0,11.8],[204,1053,0,11.5],[194,1031,0,10.3],[174,1021,0,9],[156,1025,0,7],[154,1037,0,6.4],[164,1041,0,5],[167,1034,0,1]]
-  plume(pole,m.brass,path,[0,0,1],{n:32,steps:150})
+  plume(pole,m.brass,crookPath,[0,0,1],{n:32,steps:150})
   eyelet(pole,m,161,1029,12,14,4)
   for(const s of [-1,1]){
     plume(pole,m.gold,[[s*15,918,-9,4,4],[s*20,934,2,7,5],[s*12,946,17,10,5],[s*-7,961,20,9,5],[s*-20,975,9,6,5],[s*-24,995,0,.1,.1]],[0,0,1],{shape:a=>1+.15*cos(4*a)})

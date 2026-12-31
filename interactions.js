@@ -581,9 +581,9 @@ export function createRiceInteraction({ scene, getHeight, road, bank, wind }) {
     }
   }
 
-  function triggerLandingShockwave(wx, wz) {
+  function triggerLandingShockwave(wx, wz, slam = false) {
     if (!isInRiceZone(wx, wz)) return;
-    shockwave = { x: wx, z: wz, age: 0, duration: 0.44, maxRadius: 2.1 };
+    shockwave = { x: wx, z: wz, age: 0, duration: slam ? 0.58 : 0.44, maxRadius: slam ? 3.05 : 2.1 };
     stampBilateralWake({
       wx,
       wz,
@@ -591,14 +591,14 @@ export function createRiceInteraction({ scene, getHeight, road, bank, wind }) {
       footLZ: wz,
       footRX: wx + 0.12,
       footRZ: wz,
-      outerRadius: 0.88,
+      outerRadius: slam ? 1.24 : 0.88,
       lodgingPeak: 0.92,
       elasticPeak: 1.0,
       mdx: 0,
       mdz: 1,
       isCrouch: true,
     });
-    emitHusks(wx, wz, 18, 1.55);
+    emitHusks(wx, wz, slam ? 34 : 18, slam ? 2.25 : 1.55);
   }
 
   function update(dt, actorState) {
@@ -623,13 +623,22 @@ export function createRiceInteraction({ scene, getHeight, road, bank, wind }) {
         handRX,
         handRY,
         handRZ,
+        staffTipX,
+        staffTipY,
+        staffTipZ,
+        staffTipVx = 0,
+        staffTipVz = 0,
+        staffTipSpeed = 0,
+        staffMidX,
+        staffMidY,
+        staffMidZ,
       } = actorState;
       const moveLen = Math.hypot(vx, vz);
       const mdx = moveLen > 0.05 ? vx / moveLen : Math.sin(actorState.yaw);
       const mdz = moveLen > 0.05 ? vz / moveLen : Math.cos(actorState.yaw);
 
       if (justLanded) {
-        triggerLandingShockwave(x, z);
+        triggerLandingShockwave(x, z, action === 'swing');
       }
 
       if (isAirborne) {
@@ -653,6 +662,23 @@ export function createRiceInteraction({ scene, getHeight, road, bank, wind }) {
           mdx,
           mdz,
           isCrouch: true,
+        });
+      } else if (action === 'swing') {
+        // Wide martial bow/horse stance parts rice canopy around planted boots
+        uniforms.uActorRice.value.set(x, z, 0.92, 0.88);
+        uniforms.uActorRiceMotion.value.set(mdx, mdz, 0.22, clamp(0.35 + staffTipSpeed * 0.14, 0.35, 1.25));
+        stampBilateralWake({
+          wx: x,
+          wz: z,
+          footLX,
+          footLZ,
+          footRX,
+          footRZ,
+          outerRadius: 0.78,
+          lodgingPeak: 0.68,
+          elasticPeak: 0.86,
+          mdx,
+          mdz,
         });
       } else if (action === 'run' || speed > 3.2) {
         uniforms.uActorRice.value.set(x, z, 0.96, 1.0);
@@ -711,8 +737,51 @@ export function createRiceInteraction({ scene, getHeight, road, bank, wind }) {
         });
       }
 
-      // Free right-hand panicle brushing ("拂穗") when hand is at panicle elevation
-      if (!isAirborne && !crouched && handRX !== undefined && isInRiceZone(handRX, handRZ)) {
+      // Martial arts staff sweep ("棍扫稻浪") or free right-hand panicle brushing ("拂穗")
+      if (
+        !isAirborne &&
+        action === 'swing' &&
+        staffTipX !== undefined &&
+        (isInRiceZone(staffTipX, staffTipZ) || (staffMidX !== undefined && isInRiceZone(staffMidX, staffMidZ)))
+      ) {
+        const tipGround = getHeight(staffTipX, staffTipZ);
+        const relTipY = staffTipY - tipGround;
+        if (relTipY >= -0.05 && relTipY <= 1.52 && staffTipSpeed > 0.85) {
+          const tLen = Math.hypot(staffTipVx, staffTipVz);
+          const tvx = tLen > 0.08 ? staffTipVx / tLen : mdx;
+          const tvz = tLen > 0.08 ? staffTipVz / tLen : mdz;
+          const sweepEnergy = clamp(staffTipSpeed / 4.2, 0.42, 1.38);
+          // At full extension the lantern can cross a metre between
+          // rendered frames. Fill the sweep instead of leaving isolated dots.
+          const steps = Math.min(6, Math.ceil(tLen * dt / 0.27));
+          for (let i = 1; i < steps; i++) {
+            const t = dt * i / steps;
+            const bx = staffTipX - staffTipVx * t;
+            const bz = staffTipZ - staffTipVz * t;
+            if (isInRiceZone(bx, bz)) stampHandBrush(bx, bz, 0.47, sweepEnergy, tvx, tvz);
+          }
+          uniforms.uHandRice.value.set(staffTipX, staffTipZ, 0.64, sweepEnergy);
+          if (isInRiceZone(staffTipX, staffTipZ)) {
+            stampHandBrush(staffTipX, staffTipZ, 0.58, sweepEnergy, tvx, tvz);
+          }
+          if (staffMidX !== undefined && isInRiceZone(staffMidX, staffMidZ)) {
+            const relMidY = staffMidY - getHeight(staffMidX, staffMidZ);
+            if (relMidY <= 1.48) {
+              stampHandBrush(staffMidX, staffMidZ, 0.46, sweepEnergy * 0.88, tvx, tvz);
+            }
+          }
+          if (staffTipSpeed > 2.8 && isInRiceZone(staffTipX, staffTipZ)) {
+            huskSpawnAccum += dt * staffTipSpeed * 3.8;
+            if (huskSpawnAccum >= 1) {
+              const n = Math.min(6, Math.floor(huskSpawnAccum));
+              huskSpawnAccum -= n;
+              emitHusks(staffTipX, staffTipZ, n, clamp(staffTipSpeed * 0.28, 1.15, 1.85));
+            }
+          }
+        } else {
+          uniforms.uHandRice.value.set(999, 999, 0.35, 0);
+        }
+      } else if (!isAirborne && !crouched && handRX !== undefined && isInRiceZone(handRX, handRZ)) {
         const localGround = getHeight(handRX, handRZ);
         const relHandY = handRY - localGround;
         if (relHandY >= 0.55 && relHandY <= 1.28) {
@@ -903,6 +972,7 @@ export function createWaterEffects({ scene, getHeight, river }) {
   let dripTimer = 0;
   let swingSprayCooldownL = 0;
   let swingSprayCooldownR = 0;
+  let staffSplashCooldown = 0;
 
   const uniforms = {
     uWakeTime: { value: 0 },
@@ -1085,10 +1155,10 @@ export function createWaterEffects({ scene, getHeight, river }) {
     }
   }
 
-  function notifyJumpSplash(wx, wz, wadeDepth, isTakeoff = false) {
+  function notifyJumpSplash(wx, wz, wadeDepth, isTakeoff = false, slam = false) {
     const str = clamp(0.98 + wadeDepth * 0.85, 0.98, 1.78);
-    emitWavePacket(wx, wz, str);
-    spawnSplash(wx, wz, isTakeoff ? 14 : 26, isTakeoff ? 1.05 : 1.4);
+    emitWavePacket(wx, wz, slam ? 1.5 * str : str);
+    spawnSplash(wx, wz, isTakeoff ? 14 : slam ? 46 : 26, isTakeoff ? 1.05 : slam ? 1.92 : 1.4);
   }
 
   function update(dt, actorState) {
@@ -1097,6 +1167,7 @@ export function createWaterEffects({ scene, getHeight, river }) {
     uniforms.uWakeTime.value = wakeTime;
     swingSprayCooldownL = Math.max(0, swingSprayCooldownL - dt);
     swingSprayCooldownR = Math.max(0, swingSprayCooldownR - dt);
+    staffSplashCooldown = Math.max(0, staffSplashCooldown - dt);
 
     // 1. Advect discrete dispersive wave rings downstream with creek flow
     for (let i = 0; i < PACKET_SLOTS; i++) {
@@ -1224,7 +1295,9 @@ export function createWaterEffects({ scene, getHeight, river }) {
       }
 
       if (staffSubDepth > 0.01 && staffWaterX !== undefined) {
-        const inStaffSpd = Math.hypot(sv.vx - vx, sv.vz - vz);
+        const inStaffSpd = actorState.action === 'swing'
+          ? Math.min(7, actorState.staffTipSpeed)
+          : Math.hypot(sv.vx - vx, sv.vz - vz);
         uniforms.uStaffWater.value.set(staffWaterX, staffWaterZ, staffSubDepth, inStaffSpd);
       } else {
         uniforms.uStaffWater.value.set(999, 999, 0, 0);
@@ -1283,6 +1356,30 @@ export function createWaterEffects({ scene, getHeight, river }) {
           dripTimer = 0.16;
           spawnHemDrip(actorState.x, actorState.groundY, actorState.z, actorState.wetHeight);
         }
+      }
+    }
+
+    // Martial staff cleave / horizontal sweep skimming creek free surface ("棍击溪流、激水成花")
+    if (
+      actorState &&
+      !actorState.onBridge &&
+      actorState.action === 'swing' &&
+      actorState.staffTipX !== undefined &&
+      staffSplashCooldown <= 0
+    ) {
+      const crossesWater = actorState.staffSubDepth > 0;
+      const tx = crossesWater ? actorState.staffWaterX : actorState.staffTipX;
+      const ty = actorState.staffTipY;
+      const tz = crossesWater ? actorState.staffWaterZ : actorState.staffTipZ;
+      const tSpd = actorState.staffTipSpeed || 0;
+      const bedY = getHeight(tx, tz);
+      if (bedY < -0.025 && (crossesWater || (ty <= 0.08 && ty >= bedY - 0.08)) && tSpd > 2.1) {
+        staffSplashCooldown = 0.11;
+        const energy = clamp(tSpd * 0.17, 0.52, 1.25);
+        emitWavePacket(tx, tz, clamp(0.45 + tSpd * 0.12, 0.45, 1.15));
+        const bias = Math.min(1, 5 / tSpd);
+        spawnSplash(tx, tz, tSpd > 4.2 ? 12 : 5, energy, 0.03,
+          (actorState.staffTipVx || 0) * bias, (actorState.staffTipVz || 0) * bias);
       }
     }
 

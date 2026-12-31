@@ -38,7 +38,7 @@ i{width:1px;height:21px;background:#ffecb445;margin:0 4px}
 #actions,#caption{display:none}
 .acting #pose{display:none}
 .acting:not(.render) #actions{display:flex;bottom:86px}
-#actions button{padding:8px 18px}
+#actions button{padding:8px 15px}
 #actions span{font-size:10px;opacity:.7;margin-right:7px}
 .reel #caption{display:block;position:fixed;top:49px;left:58px;color:#253959;font:23px Georgia,serif;letter-spacing:4px;z-index:1}
 #caption::before{content:"✦   CLOUD-LANTERN   /   MOTION";display:block;color:#9b5d22;font:600 11px system-ui;letter-spacing:3.2px;padding-bottom:10px;border-bottom:1px solid #b77d40aa;margin-bottom:12px}
@@ -49,14 +49,37 @@ i{width:1px;height:21px;background:#ffecb445;margin:0 4px}
  nav[aria-label="View"]{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));width:min(96vw,480px)}
  [data-view="portrait"]{grid-column:span 2}
  nav button,aside button{font-size:11px;padding:9px 3px}
- .acting:not(.render) #actions{bottom:106px;width:min(96vw,450px);flex-wrap:nowrap}
- #actions button{padding:9px 4px;font-size:12px}
+ .acting:not(.render) #actions{bottom:106px;width:min(96vw,460px);flex-wrap:nowrap}
+ #actions button{padding:9px 2px;font-size:11px}
  .render nav{display:none}
 }
 @media(max-width:370px){nav button,aside button{font-size:10px}}
 </style>
 <script type="importmap">
-{"imports":{"three":"../node_modules/three/build/three.module.js","three/addons/":"../node_modules/three/examples/jsm/"}}
+{
+  "imports": {
+    "three": "../node_modules/three/build/three.module.js",
+    "three/addons/": "../node_modules/three/examples/jsm/",
+    "./backdrop.js": "./backdrop.js?v=20261231d",
+    "./cape.js": "./cape.js?v=20261231d",
+    "./character.js": "./character.js?v=20261231d",
+    "./cloth-physics.js": "./cloth-physics.js?v=20261231d",
+    "./dynamics.js": "./dynamics.js?v=20261231d",
+    "./garments.js": "./garments.js?v=20261231d",
+    "./hands.js": "./hands.js?v=20261231d",
+    "./main.js": "./main.js?v=20261231d",
+    "./materials.js": "./materials.js?v=20261231d",
+    "./motion-checks.js": "./motion-checks.js?v=20261231d",
+    "./motions.js": "./motions.js?v=20261231d",
+    "./physics.js": "./physics.js?v=20261231d",
+    "./portrait.js": "./portrait.js?v=20261231d",
+    "./prop.js": "./prop.js?v=20261231d",
+    "./rig.js": "./rig.js?v=20261231d",
+    "./sculpt.js": "./sculpt.js?v=20261231d",
+    "./showcase.js": "./showcase.js?v=20261231d",
+    "./staff-trail.js": "./staff-trail.js?v=20261231d"
+  }
+}
 </script>
 </head>
 <body>
@@ -78,6 +101,7 @@ i{width:1px;height:21px;background:#ffecb445;margin:0 4px}
   <button data-action="run" aria-keyshortcuts="3"><span>3</span>Run</button>
   <button data-action="jump" aria-keyshortcuts="4"><span>4</span>Jump</button>
   <button data-action="crouch" aria-keyshortcuts="5"><span>5</span>Crouch</button>
+  <button data-action="swing" aria-keyshortcuts="6"><span>6</span>Swing</button>
 </nav>
 <div id="caption"></div>
 <aside aria-label="Display">
@@ -88,6 +112,6 @@ i{width:1px;height:21px;background:#ffecb445;margin:0 4px}
   <button id="spin">Turntable</button>
   <button id="wire">Wireframe</button>
 </aside>
-<script type="module" src="./main.js"></script>
+<script type="module" src="./main.js?v=20261231d"></script>
 </body>
 </html>

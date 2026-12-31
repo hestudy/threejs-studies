@@ -1,7 +1,8 @@
 // Fixed-time CPU regression pass. Coordinates below are model units. The
 // stage may turn or scale a character independently of the physics frame.
 import * as T from 'three'
-import {actions,durations} from './motions.js'
+import {actions,combo,durations,slamFlight} from './motions.js'
+import {strikePoint} from './prop.js'
 
 const V=()=>new T.Vector3()
 function segment(){
@@ -76,12 +77,24 @@ export function checkMotion({root,joints,wind,motion,play,step}){
   })
   const hairCheck=maskProbe(mask,hair)
   const v=V(),inv=new T.Matrix4(),local=new T.Matrix4()
-  const ferrule=[]
+  const shaft=segment(),lamp=staff.getObjectByName('Starlight • crystal candle lantern')
+  const lampCenter=V(),butt=V(),socket=V(),tip=V()
+  const sweep=new T.Box3(),cleave=new T.Box3(),slam=new T.Box3()
+  const ferrule=[],strikingEnd=[]
   staff.getObjectByName('Walnut & burnished brass').traverse(o=>{
     if(o.material?.name!=='brass')return
-    const p=o.geometry.attributes.position,indices=[]
-    for(let i=0;i<p.count;i++)if(p.getY(i)<92)indices.push(i)
+    const p=o.geometry.attributes.position,indices=[],top=[]
+    for(let i=0;i<p.count;i++){
+      if(p.getY(i)<92)indices.push(i)
+      if(p.getY(i)>900)top.push(i)
+    }
     if(indices.length)ferrule.push({o,indices})
+    if(top.length)strikingEnd.push({o,indices:top})
+  })
+  lamp.traverse(o=>{
+    if(o.isMesh&&['brass','crystal'].includes(o.material.name)){
+      strikingEnd.push({o,indices:Array.from({length:o.geometry.attributes.position.count},(_,i)=>i)})
+    }
   })
   const points=Object.fromEntries(Object.keys(joints).map(k=>[k,V()]))
   const limbs=['L','R'].map(id=>({
@@ -96,7 +109,7 @@ export function checkMotion({root,joints,wind,motion,play,step}){
     if(!ok)throw Error(motion.action+' at phase '+motion.phase.toFixed(3)+' · '+message)
   }
   check(ferrule.length,'missing ferrule')
-  const result={treadError:0,staff:Infinity,cape:Infinity,organza:Infinity,skirt:Infinity,sash:Infinity,
+  const result={treadError:0,staff:Infinity,crook:Infinity,shaftHead:Infinity,shaftCape:Infinity,lampCape:Infinity,cape:Infinity,organza:Infinity,skirt:Infinity,sash:Infinity,
     tassel:Infinity,thigh:Infinity,knee:Infinity,skirtArm:Infinity,sashArm:Infinity,capeBody:Infinity,capeArm:Infinity,capeForearm:Infinity,
     velvetOverOrganza:Infinity,sashOutsideSkirt:Infinity,upperOutsideLower:Infinity,badgeError:0,
     hairRootError:0,hairLengthError:0,hairExcursion:0,cuffBloom:0}
@@ -113,6 +126,34 @@ export function checkMotion({root,joints,wind,motion,play,step}){
       local.multiplyMatrices(inv,o.matrixWorld)
       for(const i of indices)result.staff=Math.min(result.staff,o.getVertexPosition(i,v).applyMatrix4(local).y)
     }
+    const wielding=motion.action==='swing'
+    if(wielding){
+      for(const {o,indices} of strikingEnd){
+        local.multiplyMatrices(inv,o.matrixWorld)
+        for(const i of indices)result.crook=Math.min(result.crook,o.getVertexPosition(i,v).applyMatrix4(local).y)
+      }
+      local.multiplyMatrices(inv,staff.matrixWorld)
+      shaft.set(butt.setFromMatrixPosition(local),socket.set(0,990,0).applyMatrix4(local))
+      lampCenter.setFromMatrixPosition(lamp.matrixWorld).applyMatrix4(inv)
+      result.shaftHead=Math.min(result.shaftHead,Math.sqrt(shaft.distanceSq(points.head)))
+      tip.fromArray(strikePoint).applyMatrix4(local)
+      const t=motion.swingTime
+      if(t>=.24&&t<=.69)sweep.expandByPoint(tip)
+      if(motion.stage===2)cleave.expandByPoint(tip)
+      if(motion.stage===3)slam.expandByPoint(tip)
+      if(t>=combo.release&&t<=combo.touch){
+        const target=combo.extension+slamFlight(t)
+        check(Math.abs(points.pelvis.y-target)<.002,'leg IK shortened ballistic arc')
+      }
+      if(t>=2.22&&t<=2.37){
+        const {wristL,wristR,elbowL,elbowR,head}=points
+        check(Math.min(wristL.y,wristR.y)>head.y+175,'hands below the crown')
+        check(elbowL.x>head.x+65&&elbowR.x<head.x-65,'elbows crossed the face')
+        check(Math.min(elbowL.y,elbowR.y)>head.y+55,'dropped elbow during windup')
+      }
+      check(result.crook>=4,'crook/lantern floor '+result.crook)
+      check(result.shaftHead>142&&lampCenter.distanceTo(points.head)>250,'weapon crossed portrait')
+    }
     let low=Infinity
     for(const {id,thigh,arm,forearm,sole} of limbs){
       local.multiplyMatrices(inv,sole.matrixWorld)
@@ -128,6 +169,10 @@ export function checkMotion({root,joints,wind,motion,play,step}){
         const bend=v.subVectors(knee,hip).angleTo(V().subVectors(points['ankle'+id],knee))*180/Math.PI
         check(bend>105&&bend<118,'crouch flexion '+bend)
       }
+    }
+    if(wielding&&!motion.fade){
+      const lift=slamFlight(motion.swingTime)
+      check(lift>.002?low>=lift-.002:low<.002,'unexpected support in staff strike')
     }
     check(result.treadError<.002,'tread height error '+result.treadError)
     check(result.staff>=4,'ferrule clearance '+result.staff)
@@ -153,6 +198,10 @@ export function checkMotion({root,joints,wind,motion,play,step}){
           result.sashArm=Math.min(result.sashArm,Math.sqrt(Math.min(r.forearm.distanceSq(v),palm.distanceSq(v))))
         }
         if(type==='cape'){
+          if(wielding){
+            result.shaftCape=Math.min(result.shaftCape,Math.sqrt(shaft.distanceSq(v)))
+            result.lampCape=Math.min(result.lampCape,lampCenter.distanceTo(v))
+          }
           body=Math.min(body,torso.distanceSq(v),neck.distanceSq(v))
           arm=Math.min(arm,l.arm.distanceSq(v),r.arm.distanceSq(v))
           forearm=Math.min(forearm,l.forearm.distanceSq(v),r.forearm.distanceSq(v))
@@ -328,6 +377,7 @@ export function checkMotion({root,joints,wind,motion,play,step}){
     check(result.badgeError<.001,'detached wing light')
     check(result.thigh>=37&&result.knee>=37,'leg intrusion '+result.thigh)
     check(result.capeBody>=63&&result.capeArm>=44&&result.capeForearm>=28,'cape penetration '+[result.capeBody,result.capeArm,result.capeForearm])
+    check(result.shaftCape>25&&result.lampCape>145,'weapon crossed cape')
     check(result.skirtArm>31&&result.sashArm>26,'arm intrusion '+[result.skirtArm,result.sashArm])
     check(result.mask>2&&result.movingHair>4,'mask intrusion '+result.mask)
     if(motion.action==='jump'&&!motion.fade){
@@ -344,14 +394,15 @@ export function checkMotion({root,joints,wind,motion,play,step}){
     }
     return low
   }
+  const presets=['calm','breeze','gale','breeze','calm','breeze']
   for(const [i,name] of actions.entries()){
     play(name)
-    wind.setPreset(['calm','breeze','gale','breeze','calm'][i])
+    wind.setPreset(presets[i%presets.length])
     for(let f=0;f<40;f++){
       step(1/60)
       sample(f%3===0)
     }
-    const n=Math.ceil(durations[name]*30)
+    const n=Math.ceil(durations[name]*(name==='swing'?60:30))
     let rise=0,land=false,angle=link.rotation.x,swing=0
     for(let f=0;f<n;f++){
       if(f===Math.floor(.37*n))wind.triggerGust(1.25)
@@ -362,11 +413,18 @@ export function checkMotion({root,joints,wind,motion,play,step}){
       swing=Math.max(swing,Math.abs(link.rotation.x-angle))
     }
     check(land,'missing support phase')
-    check(name==='jump'?rise>350:name==='run'?rise>20:rise<.002,'unexpected flight height '+rise)
+    check(name==='jump'?rise>350:name==='swing'?rise>320:name==='run'?rise>20:rise<.002,'unexpected flight height '+rise)
     check(swing>.001,'inactive lantern')
   }
-  // Let the last gust decay, then check the *direction* of both tassels
+  check(sweep.min.x< -1000&&sweep.max.x>1000&&sweep.max.y-sweep.min.y<300,'short or tilted sweep')
+  check(cleave.max.y>1700&&cleave.min.y<100,'incomplete standing cleave')
+  check(slam.max.y>2040&&slam.min.y<100,'incomplete leaping cleave')
+  // Let the last gust decay in crouch, then check the *direction* of both tassels
   // and the braid relative to the ground, independent of chest or head tilt.
+  if(motion.action!=='crouch'){
+    play('crouch')
+    for(let i=0;i<45;i++)step(1/60,false)
+  }
   wind.setPreset('calm')
   for(let i=0;i<180;i++)step(1/60,i===179)
   sample(true)

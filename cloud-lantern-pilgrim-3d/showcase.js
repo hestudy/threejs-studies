@@ -20,8 +20,8 @@ export const study=[
   {name:'jump',label:'JUMP · LANDING',detail:'落地缓冲',x:1383,origin:1342,u:.797,yaw:.839},
   {name:'crouch',label:'CROUCH · GRAVITY POOL',detail:'蹲伏垂坠',x:1712,origin:1674,u:.369,yaw:.868}
 ]
-const names=['站立','走动','跑步','跳跃','蹲下']
-const cues=[0,1.8,4.2,6.6,8.8]
+const names=['站立','走动','跑步','跳跃','蹲下','挥棍']
+const cues=[0,1.8,4.2,6.6,8.8,11.0]
 const ink='#a6652a'
 function seal(){
   const c=canvas(1536),r=768
@@ -79,11 +79,12 @@ function create(m,wind,action,sheet){
   const rig=riggedCharacter(m,action,wind)
   const actor=group(null,'Pilgrim • '+action),shadows=ground(actor,sheet)
   actor.add(rig.root)
+  rig.root.add(...shadows)
   const update=()=>{
     const p=rig.motion.value
     shadows.forEach((s,i)=>{
       const side=i?'R':'L',h=p['h'+side]
-      s.position.set((i?-1:1)*p.width,.1,p['z'+side]+33+29*p['foot'+side])
+      s.position.set(i?-p.width:p.width+p.stepX,.1,p['z'+side]+33+29*p['foot'+side])
       s.scale.set(168+h,266+h,1)
       s.material.opacity=.69/(1+h*.024)
     })
@@ -107,7 +108,8 @@ export function showPlate(g,m,moments){
 export function showcase(m,wind,initial,reel){
   const {actor,rig,update}=create(m,wind,initial,false)
   const caption=document.querySelector('#caption'),buttons=document.querySelectorAll('[data-action]')
-  actor.rotation.y=.925
+  const angle=()=>rig.motion.action==='swing'?.37+.25*rig.motion.value.charge:.925
+  actor.rotation.y=angle()
   const sync=()=>{
     const action=rig.motion.action
     buttons.forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.action===action)))
@@ -115,7 +117,15 @@ export function showcase(m,wind,initial,reel){
   }
   const play=name=>{rig.play(name);sync()}
   sync();update()
-  let elapsed=0,cue=-1
+  const label=document.querySelector('header small'),original=label.textContent
+  const titles=['','01 / 03　横扫','02 / 03　竖劈','03 / 03　跳劈']
+  let elapsed=0,cue=-1,stage=0
+  function showStage(visible=true){
+    const current=visible?rig.motion.stage:0
+    if(current===stage)return
+    stage=current
+    label.textContent=stage?'✦  '+titles[stage]:original
+  }
   function step(dt){
     if(reel){
       const index=cues.findLastIndex(t=>elapsed+1e-6>=t)
@@ -123,8 +133,10 @@ export function showcase(m,wind,initial,reel){
       // One leap with a full recovery before settling into the crouch.
       if(index===3&&elapsed+dt>=cues[3]+durations.jump-1e-6)rig.play('stand')
     }
+    actor.rotation.y+=(angle()-actor.rotation.y)*(1-Math.exp(-dt*9))
     rig.step(dt)
+    showStage()
     elapsed+=dt;update()
   }
-  return {actor,rig,play,step}
+  return {actor,rig,play,step,showStage}
 }

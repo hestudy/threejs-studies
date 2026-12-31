@@ -2,8 +2,8 @@
 // Foot heights are *tread clearance*, independent of ankle and toe angles.
 import {tau,sin,cos,mix,sat,smooth} from './sculpt.js'
 
-export const actions=['stand','walk','run','jump','crouch']
-export const durations={stand:4.8,walk:1.18,run:.66,jump:1.74,crouch:3.6}
+export const actions=['stand','walk','run','jump','crouch','swing']
+export const durations={stand:4.8,walk:1.18,run:.66,jump:1.74,crouch:3.6,swing:3.4}
 const gait=a=>a==='walk'||a==='run'
 const wave=(x,a,b)=>smooth((x-a)/(b-a))
 const pulse=(x,a,b,c,d)=>wave(x,a,b)*(1-wave(x,c,d))
@@ -238,9 +238,219 @@ function jump(u,p){
   p.hook+=.177*lift+.107*float-.131*settle
   return p
 }
+// Seconds on one continuous timeline. A player can release at either
+// arrest, while the studio follows the complete phrase without blending.
+export const combo={sweep:.8,cleave:1.6,release:1.95,touch:2.65,land:2.79,height:343,extension:578}
+const recoverAt=[0,.70,1.51,2.98]
+export function slamFlight(t){
+  const a=sat((t-combo.release)/(combo.touch-combo.release))
+  return 4*combo.height*a*(1-a) // 0.70 s at 9.8 m/s², 1.75 mm per unit
+}
+
+// Time, frontal roll, depth tilt, palm bearing, slide down the shaft.
+// The rear hand travels down the walnut to extend the striking radius.
+const sequence=keys=>keys.map(([time,...values])=>[time/durations.swing,...values])
+const weapon=sequence([
+  [0,.18,.10,-1.36,0],
+  [.13,-.88,.10,-1.33,265],
+  [.24,-1.57,-.04,-1.37,478],
+  [.32,-1.63,.04,-1.5,508],
+  [.40,-1.61,.61,-1.54,519],
+  [.45,-1.42,1.19,-1.54,525],
+  [.48,0,1.41,-1.57,527],
+  [.51,1.42,1.19,-1.56,526],
+  [.56,1.66,.58,-1.48,525],
+  [.64,1.77,.12,-1.36,520],
+  [.69,1.74,-.01,-1.44,515],
+  [.80,1.43,-.27,-1.60,488],
+  [.94,.78,-.50,-1.82,423],
+  [1.07,.22,-.46,-1.68,399],
+  [1.16,.04,-.24,-1.52,420],
+  [1.23,-.23,.21,-1.61,446],
+  [1.32,-1.32,.88,-2.07,508],
+  [1.43,-2.48,.61,-1.76,524],
+  [1.48,-2.49,.60,-1.74,521],
+  [1.60,-2.43,.68,-1.72,515],
+  [1.71,-2.35,.77,-1.71,510],
+  [1.78,-2.21,.89,-1.74,508],
+  [1.89,-1.53,1.24,-1.87,508],
+  [2.01,-.17,.29,-1.68,500],
+  [2.12,.48,-.64,-1.49,452],
+  [2.23,1.01,-.74,-1.50,451],
+  [2.36,1.04,-.77,-1.50,451],
+  [2.41,.71,-.80,-1.61,454],
+  [2.49,.10,-.21,-1.49,480],
+  [2.55,-.64,.76,-1.61,505],
+  [2.60,-1.57,1.16,-1.56,510],
+  [2.67,-2.58,.74,-1.74,510],
+  [2.75,-2.57,.75,-1.74,510],
+  [2.86,-2.54,.76,-1.74,510],
+  [2.96,-2.16,.86,-1.68,514],
+  [3.02,-1.77,.86,-1.64,515],
+  [3.10,-.96,.49,-1.56,367],
+  [3.22,-.12,.065,-1.41,173],
+  [3.4,.18,.10,-1.36,0]
+])
+// The hand path leads the head. Pull the butt in after contact, sweep
+// through a long radius, then dwell above the crown as the legs scissor.
+const pair=sequence([
+  [0,148,-94,291],
+  [1.49,185,-115,288],
+  [1.61,127,-129,303],
+  [1.75,111,-115,319],
+  [1.84,111,-53,339],
+  [1.91,105,67,356],
+  [2.01,72,239,234],
+  [2.13,22,309,50],
+  [2.24,-20,312,-75],
+  [2.36,-22,312,-78],
+  [2.43,7,304,-10],
+  [2.49,36,279,168],
+  [2.55,109,149,311],
+  [2.60,116,12,347],
+  [2.67,94,-122,319],
+  [2.79,94,-104,319],
+  [2.88,99,-89,326],
+  [3.03,157,22,340],
+  [3.4,148,-94,291]
+])
+// Fist leads the weighted head. Shoulder-space reach, height, depth,
+// outward elbow pole, clavicle elevation.
+const fist=sequence([
+  [0,132,-54,167,.43,0],
+  [.19,206,-49,153,.66,3],
+  [.29,244,-26,157,.7,6],
+  [.40,211,-41,219,.76,6],
+  [.48,132,-58,273,.76,2],
+  [.61,-163,-87,257,.68,-3],
+  [.68,-198,-81,238,.62,-5],
+  [.80,-139,-8,258,.67,7],
+  [.94,9,129,258,.74,19],
+  [1.12,129,207,152,.71,25],
+  [1.23,145,173,201,.7,18],
+  [1.35,136,3,276,.76,5],
+  [1.45,131,-103,269,.77,-8],
+  [1.62,76,-87,267,.80,-4],
+  [1.78,82,-81,248,.86,-2],
+  [1.96,85,156,215,1.00,21],
+  [2.24,60,270,45,1.28,39],
+  [2.39,60,255,65,1.28,38],
+  [2.55,76,162,218,1.00,21],
+  [2.67,105,-96,254,.88,-8],
+  [2.79,110,-86,256,.85,-12],
+  [2.91,121,-60,254,.78,-5],
+  [3.12,125,65,267,.61,10],
+  [3.4,132,-54,167,.43,0]
+])
+
+// Heel drive leads hips, thorax and finally the arm. Each spinal angle
+// is a model-space target, not a rotation added to its parent.
+function torque(t){
+  return .66*pulse(t,0,.24,.27,.50)-.89*pulse(t,.26,.59,.68,1.09)
+    +.37*pulse(t,.74,1.11,1.16,1.40)-.39*pulse(t,1.16,1.45,1.56,1.91)
+    +.22*pulse(t,1.77,2.18,2.35,2.60)-.25*pulse(t,2.41,2.67,2.83,3.24)
+}
+function swing(u,p){
+  rest(0,false,p)
+  const t=u*durations.swing
+  const [roll,depth,bearing,slide]=stride(weapon,u)
+  const [reach,raise,forward,elbow,lift]=stride(fist,u)
+  const [gx,gy,gz]=stride(pair,u)
+  p.twoHand=pulse(t,1.46,1.73,2.85,3.12)
+  p.guide=pulse(t,1.47,1.68,2.91,3.10)
+  p.charge=pulse(t,1.84,2.14,2.39,2.67)
+  p.gripX=gx;p.gripY=gy;p.gripZ=gz
+  const ready=pulse(t,0,.13,3.17,3.4)
+  const load=bell(t,0,.25,.49),sweep=pulse(t,.25,.61,.68,1.08)
+  const high=bell(t,.68,1.11,1.39),chop=pulse(t,1.14,1.46,1.57,1.81)
+  const hang=pulse(t,2,2.20,2.37,2.49)
+  const gather=bell(t,1.56,1.78,1.96),arch=pulse(t,1.83,2.17,2.34,2.54)
+  const smash=pulse(t,2.37,2.65,2.86,3.18),sink=bell(t,2.65,2.79,3.16)
+  const guard=bell(t,2.86,3.13,3.4)
+  p.out=mix(p.out,roll,ready);p.staff=mix(p.staff,depth,ready)
+  // Compensate the ZXY singularity as the pole points forward. The
+  // forearm rolls progressively across the sweep, not in one frame.
+  const rollThrough=mix(-1.63,1.69,wave(t,.326,.634))
+  p.hook=mix(p.hook,bearing,ready)+(rollThrough-roll)*pulse(t,.25,.37,.59,.72)
+  p.slide=slide
+  p.reach=mix(p.reach,reach,ready);p.raise=mix(p.raise,raise,ready);p.forward=mix(p.forward,forward,ready)
+  p.elbowOut=mix(p.elbowOut,elbow,ready);p.elbowBack+=-.15*ready+.69*p.charge
+  p.liftL+=lift+35*p.charge+13*hang;p.protractL+=14*sweep+18*chop+16*smash
+  p.strike=bell(t,.51,.61,.76)+bell(t,1.32,1.43,1.58)+1.38*bell(t,2.57,2.67,2.91)
+
+  // 横扫 — step wide before the release. 竖劈 — advance into a bow stance.
+  // 收腿起跳 — draw the lead foot under the hip before triple extension.
+  const wide=pulse(t,.11,.36,1.61,1.77),advance=pulse(t,.88,1.13,1.61,1.77)
+  const step=bell(t,.10,.23,.37),lead=bell(t,.87,.99,1.14),pull=bell(t,1.60,1.68,1.78)
+  const tuck=bell(t,1.95,2.27,2.65),trail=pulse(t,1.95,2.18,2.32,2.72)
+  const split=pulse(t,2.32,2.64,3.02,3.26),collect=bell(t,3.01,3.13,3.27)
+  const push=bell(t,1.85,1.96,2.13),catchToe=pulse(t,2.43,2.63,2.66,2.78)
+  const flight=slamFlight(t)
+  p.hL=57*step+68*lead+37*pull+flight+180*tuck+47*collect
+  p.hR=flight+76*trail+32*bell(t,2.46,2.65,2.73)
+  p.zL+=84*wide+94*advance+145*tuck+105*split
+  p.zR-=182*trail
+  p.stepX=69*wide+52*split
+  p.footL=.32*step+.27*lead+.18*pull+.72*push+.42*tuck+.61*catchToe+.32*collect
+  p.footR=.19*sweep+.22*chop+.76*push+1.05*trail+.66*catchToe
+  p.toeL=-.56*push-.49*catchToe;p.toeR=-.19*sweep-.22*chop-.56*push-.47*catchToe
+  p.splayL+=.24*wide+.18*split;p.trackL+=.19*wide+.21*split+.11*gather
+  p.trackR+=.17*wide+.13*gather+.1*sink
+  p.x+=-33*load+42*sweep-21*high+34*chop-14*gather+24*split
+  p.z+=-31*load+36*sweep+67*chop-69*gather+29*smash-65*sink
+  p.fold=.16*wide+.24*chop+.57*gather+.61*sink
+
+  // Match both ends of the free-flight parabola in position AND speed.
+  // The right foot follows the left on landing; knees absorb the drop.
+  const {release,touch,land}=combo
+  const speed=4*combo.height/(touch-release)
+  if(t<1.78)p.y=mix(p.y-52*load-94*sweep-30*high-117*chop,381,gather)
+  else if(t<release){
+    const x=(t-1.78)/(release-1.78)
+    p.y=mix(381,combo.extension,smooth(x))-speed*(release-1.78)*x*x*(1-x)
+  }else if(t<touch)p.y=combo.extension+flight
+  else if(t<land){
+    const x=(land-t)/(land-touch)
+    p.y=mix(368,combo.extension,smooth(x))-speed*(land-touch)*x*x*(1-x)
+  }else p.y=mix(368,p.y,wave(t,land,3.31))
+
+  p.yaw+=.63*ready*torque(t+.045);p.waistYaw+=.82*ready*torque(t+.012);p.twist+=torque(t-.034)
+  p.neckYaw+=.62*ready*torque(t+.032);p.look+=.41*ready*torque(t+.065)
+  p.pelvisPitch+=.076*sweep+.17*chop+.21*gather-.14*arch+.18*smash+.07*sink
+  p.lumbar+=.13*sweep-.11*high+.23*chop+.28*gather-.24*arch+.32*smash+.09*sink
+  p.lean+=.10*load+.17*sweep-.18*high+.28*chop+.34*gather-.40*arch+.43*smash+.084*sink
+  p.neckPitch+=.06*sweep-.08*high+.13*chop+.08*gather-.09*arch+.21*smash
+  p.nod+=-.12*high+.16*chop+.16*arch+.23*smash+.10*sink
+  p.tip+=-.09*load+.12*sweep+.08*chop-.05*arch+.09*smash
+  p.bank+=-.067*load+.085*sweep+.06*chop-.074*arch+.085*split
+  p.tilt+=-.113*load+.128*sweep-.073*high+.043*chop-.04*arch+.035*smash
+  p.ribs+=4*high+7*arch-5*sink;p.suspension+=4*high+5*arch-5*sink
+
+  // The counterbalancing palm clears the crossing shaft, folds in on
+  // the gather, then opens to brake the descending shoulder.
+  p.arm+=-.42*ready-.46*load+.46*sweep-.31*high+.41*gather-.73*arch-.12*smash-.47*guard
+  p.bend+=.4*ready+.53*load-.31*sweep+.38*high-.33*chop-.19*arch-.36*smash
+  p.spread+=.35*ready+.54*load+.74*sweep+.78*chop+.68*arch+.91*smash
+  p.sweep+=.18*load-.28*sweep+.08*chop+.13*smash
+  p.inward+=.13*ready+.27*load-.23*chop-.25*smash
+  p.wrist+=.18*ready+.42*sweep+.39*chop+.41*smash+.22*guard
+  p.pronate+=.24*ready+.29*chop+.32*smash;p.deviate+=.18*guard
+  p.fingers+=.19*load+.11*gather-.12*arch-.06*smash
+  p.liftR+=5*load+7*sweep+7*chop+70*arch+13*hang+6*smash
+  p.protractR+=7*load+9*chop+21*arch+18*smash
+  p.slip=.27*ready+.59*sweep+.64*chop+.73*arch+.7*smash
+  p.beat=ready*sin(tau*3*u)
+  return p
+}
+
 function pose(action,u,p){
+  p.slide=0;p.strike=0;p.stepX=0
+  p.twoHand=0;p.charge=0;p.guide=0
+  // During a cancelled gather the guide fades while still out in front.
+  p.gripX=148;p.gripY=-94;p.gripZ=291
   if(gait(action))return travel(u,action==='run',p)
   if(action==='jump')return jump(u,p)
+  if(action==='swing')return swing(u,p)
   return rest(u,action==='crouch',p)
 }
 
@@ -250,11 +460,11 @@ function pose(action,u,p){
 // braking & landing impact), or tight whole-body explosive preload (takeoff).
 const tier={}
 for(const k of ['lumbar','waistRoll','waistYaw','lean','twist','tilt','ribs','liftL','liftR','protractL','protractR'])tier[k]=1
-for(const k of ['arm','spread','sweep','bend','inward','reach','raise','forward','elbowOut','elbowBack','neckPitch','neckYaw','neckRoll','suspension'])tier[k]=2
-for(const k of ['staff','out','hook','wrist','pronate','deviate','fingers','look','nod','tip'])tier[k]=3
+for(const k of ['arm','spread','sweep','bend','inward','reach','raise','forward','twoHand','guide','charge','gripX','gripY','gripZ','elbowOut','elbowBack','neckPitch','neckYaw','neckRoll','suspension'])tier[k]=2
+for(const k of ['staff','out','hook','slide','wrist','pronate','deviate','fingers','look','nod','tip'])tier[k]=3
 
 const linearSpan=new Set([
-  'x','y','z','zL','zR','hL','hR','width','reach','raise','forward',
+  'slide','stepX','gripX','gripY','gripZ','x','y','z','zL','zR','hL','hR','width','reach','raise','forward',
   'ribs','suspension','liftL','liftR','protractL','protractR'
 ])
 const gazeSet=new Set(['look','nod','neckPitch','neckYaw'])
@@ -267,6 +477,11 @@ const bell=(x,a,p,b)=>pulse(x,a,p,p,b)
 function channelLag(k,kind){
   const tr=tier[k]||0
   if(kind==='takeoff')return tr===0||sprintPumpSet.has(k)||k==='spread'?0:tr===3?.068:.034
+  if(kind==='martial'){
+    if(gazeSet.has(k))return 0
+    if(postureLeadSet.has(k))return .016
+    return [0.024,0.052,0.092,0.145][tr]
+  }
   if(kind==='initiate'){
     if(gazeSet.has(k))return 0
     if(postureLeadSet.has(k))return .018
@@ -294,6 +509,8 @@ function channelLag(k,kind){
 function transitionKind(from,to){
   if(to==='jump')return 'takeoff'
   if(from==='jump')return 'land'
+  if(to==='swing')return 'martial'
+  if(from==='swing')return gait(to)?'initiate':to==='crouch'?'descend':'recover'
   if(gait(from)&&gait(to))return to==='run'?'upshift':'downshift'
   if(!gait(from)&&gait(to))return 'initiate'
   if(gait(from)&&!gait(to))return 'stop'
@@ -306,8 +523,11 @@ function transitionLength(from,to,wait){
     if(to==='crouch')return wait?.38:.46
     if(to==='run')return .32
     if(to==='walk')return .38
+    if(to==='swing')return wait?.32:.36
     return .44
   }
+  if(to==='swing')return from==='crouch'?.26:gait(from)?.21:.16
+  if(from==='swing')return to==='crouch'?.48:gait(to)?.36:.42
   if(from==='walk'&&to==='run')return .36
   if(from==='run'&&to==='walk')return .42
   if(!gait(from)&&gait(to)){
@@ -337,10 +557,11 @@ function copyPose(dst,src){
 export class Locomotion {
   constructor(action='stand'){
     this.action=actions.includes(action)?action:'stand'
+    this.limit=3
     this.phase=0
     // Alternate two pose buffers with zero per-tick allocations. Track exact
     // instantaneous channel velocities so any transition or rapid interruption
-    // preserves C1 position and velocity continuity across all 48 channels.
+    // preserves C1 position and velocity continuity across the pose channels.
     this.value=pose(this.action,0,{})
     this.spare=pose(this.action,0,{})
     this.outgoing=pose(this.action,0,{})
@@ -355,30 +576,48 @@ export class Locomotion {
     this.fade=null
     this._fade={}
   }
+  get swingTime(){return this.phase*durations.swing}
+  get stage(){
+    if(this.action!=='swing')return 0
+    const t=this.swingTime+1e-8
+    return Math.min(this.limit,t<combo.sweep?1:t<combo.cleave?2:3)
+  }
+  get canRecover(){
+    if(!this.stage)return true
+    return this.stage===this.limit&&this.swingTime>=recoverAt[this.stage]
+  }
+  // One buffered continuation per strike. The studio calls play directly.
+  attack(){
+    if(!this.stage){
+      this.play('swing')
+      this.limit=1
+    }else this.limit=Math.min(3,this.stage+1)
+  }
   play(action){
     if(!actions.includes(action)||this.action===action)return
     const prevFade=this.fade
     const pending=prevFade?.wait>0
-    // Resuming jump while an airborne retarget is still waiting in flight
+    // Resuming the original action while a retarget waits in flight
     // cancels the pending landing switch without disturbing the ballistic arc.
-    if(pending&&action==='jump'){
+    if(pending&&action===prevFade.from){
       this.phase=prevFade.u
       this.fade=null
-      this.action='jump'
+      this.action=action
       return
     }
-    const from=pending?'jump':this.action
+    const from=pending?prevFade.from:this.action
     const uFrom=pending?prevFade.u:this.phase
     // Finish the airborne trajectory even if another button is pressed.
     // Retargeting again in flight must not throw away this momentum.
     const airborne=!pending&&from==='jump'&&this.phase>=release&&this.phase<touch
-    const wait=airborne?(touch-this.phase)*durations.jump:pending?prevFade.wait:0
+    const slam=from==='swing'&&this.swingTime>=combo.release-1e-8&&this.swingTime<combo.land
+    const wait=pending?prevFade.wait:airborne?(touch-this.phase)*durations.jump:slam?combo.land-this.swingTime:0
     const cycle=!pending&&!wait&&gait(from)&&gait(action)
     const kind=transitionKind(from,action)
     const length=transitionLength(from,action,wait>0)
     // If a switch interrupts an earlier ground blend (or aborts a pre-takeoff
     // jump gather), capture exact live pose + C1 channel velocities.
-    const coast=!wait&&(Boolean(prevFade)||(from==='jump'&&this.phase<release))
+    const coast=!wait&&(from==='swing'||Boolean(prevFade)||(from==='jump'&&this.phase<release))
     const curr=this.value
     if(coast){
       copyPose(this.held,curr)
@@ -427,6 +666,7 @@ export class Locomotion {
     f.from=from
     f.u=uFrom
     f.cycle=cycle
+    if(action==='swing')this.limit=3
     f.kind=kind
     f.t=0
     f.length=length
@@ -450,10 +690,10 @@ export class Locomotion {
     if(f?.wait>0){
       const airborne=Math.min(f.wait,dt)
       f.wait-=airborne
-      f.u+=airborne/durations.jump
+      f.u+=airborne/durations[f.from]
       dt-=airborne
       if(dt<=0){
-        jump(f.u,out)
+        pose(f.from,f.u,out)
         if(totalDt>0){
           const inv=1/totalDt
           for(const k in out)this.velocity[k]=(out[k]-prev[k])*inv
@@ -472,6 +712,10 @@ export class Locomotion {
       }
     }
     this.phase=(this.phase+dt*rate)%1
+    if(action==='swing'&&this.limit<3){
+      const gate=this.limit===1?combo.sweep:combo.cleave
+      this.phase=Math.min(this.phase,gate/durations.swing)
+    }
     const next=pose(action,this.phase,out)
     if(f){
       const t=(f.t+=dt)/f.length
@@ -506,17 +750,21 @@ export class Locomotion {
 
       for(const k in next){
         const lag=channelLag(k,f.kind)
-        const w=wave(tNorm,lag,Math.min(1,.83+.78*lag))
+        // On a cancelled gather, let go before the staff rolls back
+        // through vertical. The rear palm cannot follow that reversal.
+        const release=f.from==='swing'&&(k==='twoHand'||k==='guide')
+        const w=release?wave(tNorm,0,.44):wave(tNorm,lag,Math.min(1,.83+.78*lag))
         let val=mix(src[k],next[k],w)
-        if(f.coast){
-          const span=f.length*Math.min(1,.46+1.15*lag)
-          const tauK=sat(f.t/span)
-          if(tauK<1){
-            const rawImpulse=this.inertVel[k]*span
-            const cap=linearSpan.has(k)?210:.82
-            const impulse=cap*Math.tanh(rawImpulse/cap)
-            val+=impulse*inertialDecay(tauK)
-          }
+        if(f.coast&&this.inertVel[k]){
+          // Shorten the braking interval at high speeds instead of
+          // clipping the initial derivative of a spinning limb.
+          const speed=this.inertVel[k]
+          let cap=linearSpan.has(k)?210:.82
+          // Brake before reaching either brass stop, even on a late cancel.
+          if(k==='slide')cap=Math.min(cap,2*Math.max(0,speed<0?src.slide:535-src.slide))
+          const brake=release ? .33 : Math.min(1,.46+1.15*lag)
+          const span=Math.min(f.length*brake,cap/Math.abs(speed))
+          val+=speed*span*inertialDecay(f.t/span)
         }
         next[k]=val
       }
@@ -669,6 +917,43 @@ export class Locomotion {
           next.lean+=.058*launchImp
           next.z+=14*launchImp
         }
+      }else if(kind==='martial'){
+        // Entry into Wushu staff form: grounded root coil + gaze/hip anticipation + non-skating stance setup
+        const coil=bell(tNorm,0,.24,.68)
+        next.y-=(f.from==='crouch'?6:14)*coil
+        next.lean+=.045*coil
+        next.lumbar+=.030*coil
+        if(!f.coast&&(f.from==='crouch'||gait(f.from))){
+          const stepL=bell(tNorm,.04,.22,.42),stepR=bell(tNorm,.45,.64,.84)
+          const wL=wave(tNorm,.04,.42),wR=wave(tNorm,.45,.84)
+          next.zL=mix(src.zL,targetZL,wL);next.splayL=mix(src.splayL,targetSplayL,wL)
+          next.zR=mix(src.zR,targetZR,wR);next.splayR=mix(src.splayR,targetSplayR,wR)
+          next.hL=next.hL*(1-wave(tNorm,0,.18))+11*stepL
+          next.hR=next.hR*(1-wave(tNorm,0,.44))+11*stepR
+        }
+      }else if(kind==='recover'){
+        // A stopped sweep folds back across the chest. A stopped cleave
+        // scoops the low head outside the lead knee as the rear hand opens.
+        const time=f.u*durations.swing
+        const lift=bell(tNorm,.04,.51,.97)
+        if(time<=combo.sweep+1e-6){
+          next.forward+=58*lift
+          next.raise+=32*lift
+          next.elbowOut+=.27*lift
+        }else if(time<=combo.cleave+1e-6){
+          next.reach+=68*lift
+          next.raise+=52*bell(tNorm,.34,.69,.98)
+          next.gripX+=46*lift
+          next.gripY+=56*lift
+        }
+        // Settle the ribs and hips as the weighted crook returns upright.
+        const settle=bell(tNorm,0,.30,.82)
+        next.y-=8*settle
+        next.ribs-=1.6*settle
+        // Pick up the forward boot to collect the bow stance.
+        const collect=bell(tNorm,0,.39,.84)*sat((src.zL-24)/95)
+        next.hL+=32*collect
+        next.footL+=.16*collect
       }else if(kind==='land'){
         if(gait(action)){
           // Jump -> Walk/Run: plyometric stretch-shortening roll-out into stride
@@ -697,6 +982,8 @@ export class Locomotion {
 
       next.hL=Math.max(0,next.hL);next.hR=Math.max(0,next.hR)
       next.slip=sat(next.slip);next.fold=sat(next.fold)
+      next.twoHand=sat(next.twoHand);next.guide=sat(next.guide);next.charge=sat(next.charge)
+      next.slide=Math.min(535,Math.max(0,next.slide))
       if(t>=1)this.fade=null
     }
     if(totalDt>0){

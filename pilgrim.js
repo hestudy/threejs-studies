@@ -3,13 +3,14 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { riggedCharacter } from './cloud-lantern-pilgrim-3d/rig.js';
 import { palette, canvas as makeCanvas, texture as makeTexture } from './cloud-lantern-pilgrim-3d/materials.js';
 import { WindSimulation } from './cloud-lantern-pilgrim-3d/physics.js';
-import { durations } from './cloud-lantern-pilgrim-3d/motions.js';
+import { strikePoint } from './cloud-lantern-pilgrim-3d/prop.js';
+import { combo, durations, slamFlight } from './cloud-lantern-pilgrim-3d/motions.js';
 
 export const PILGRIM_SCALE = 0.00175;
 export const PILGRIM_SPAWN = Object.freeze({
   x: 5.55,
   z: 12.2,
-  yaw: -2.86, // Standing center of the dirt trail facing NNW toward scarecrow, bridge & farmhouse
+  yaw: 2.51, // Face along the path, leaving a clear lane for the forward leap.
 });
 
 const CHAR_RADIUS = 0.28;
@@ -337,7 +338,7 @@ export function createPilgrim({
     plane.rotation.x = -Math.PI / 2;
     plane.position.y = 1.2;
     plane.renderOrder = 2;
-    actor.add(plane);
+    rig.root.add(plane);
     return plane;
   });
 
@@ -382,6 +383,7 @@ export function createPilgrim({
 
   const initSupport = supportSurfaceAt(PILGRIM_SPAWN.x, PILGRIM_SPAWN.z, false);
   const state = {
+    action: rig.motion.action,
     x: PILGRIM_SPAWN.x,
     z: PILGRIM_SPAWN.z,
     groundY: initSupport.y,
@@ -432,6 +434,15 @@ export function createPilgrim({
     handRX: PILGRIM_SPAWN.x,
     handRY: initSupport.y + 0.98,
     handRZ: PILGRIM_SPAWN.z,
+    staffTipX: PILGRIM_SPAWN.x,
+    staffTipY: initSupport.y + 0.05,
+    staffTipZ: PILGRIM_SPAWN.z,
+    staffTipVx: 0,
+    staffTipVz: 0,
+    staffTipSpeed: 0,
+    staffMidX: PILGRIM_SPAWN.x,
+    staffMidY: initSupport.y + 0.65,
+    staffMidZ: PILGRIM_SPAWN.z,
     staffWaterX: PILGRIM_SPAWN.x,
     staffWaterZ: PILGRIM_SPAWN.z,
     staffSubDepth: 0,
@@ -452,7 +463,8 @@ export function createPilgrim({
 
     const wade = state.wadeGaitRatio;
     const rice = state.riceGaitRatio;
-    const lantern = state.lanternLift;
+    const isSwinging = rig.motion.action === 'swing';
+    const lantern = state.lanternLift * (isSwinging ? 0.28 : 1);
     const isGait = rig.motion.action === 'walk' || rig.motion.action === 'run';
     const movingFactor = sat(state.speed / 1.6);
 
@@ -521,7 +533,7 @@ export function createPilgrim({
     // 3. Waist-High Rice Canopy Kinematics ("高抬防绊 + 右手拂穗"):
     //    Higher swing toe-clearance against tangled culms, slightly shorter probing stride,
     //    subtle gaze-gait look-ahead, and raised right palm skimming golden panicle heads!
-    if (rice > 0.004 && !state.isAirborne && !state.crouched) {
+    if (rice > 0.004 && !state.isAirborne && !state.crouched && !isSwinging) {
       if (isGait) {
         const riceStride = lerp(1.0, rig.motion.action === 'run' ? 0.93 : 0.87, rice);
         p.zL *= riceStride;
@@ -779,8 +791,7 @@ export function createPilgrim({
   const tmpWorldVec = new T.Vector3();
   const tmpStaffTop = new T.Vector3();
   const tmpStaffBot = new T.Vector3();
-  const gripAxisObj = rig.joints.wristL.getObjectByName('Grip axis');
-  const staffPoleObj = gripAxisObj?.children?.[0] || null;
+  const staffPoleObj = rig.root.getObjectByName('Starlight • traveller’s crook');
 
   const updateLimbWorldKinematics = (dt) => {
     actor.updateMatrixWorld(true);
@@ -806,16 +817,34 @@ export function createPilgrim({
     state.handRY = tmpWorldVec.y;
     state.handRZ = tmpWorldVec.z;
 
-    // Exact y=0 free-surface intersection of the walnut lantern staff ferrule
+    // Track the striking end continuously, including the wind-up and recovery.
+    const prevTipX = state.staffTipX;
+    const prevTipY = state.staffTipY;
+    const prevTipZ = state.staffTipZ;
     state.staffSubDepth = 0;
-    if (staffPoleObj && !state.onBridge && state.wadeDepth > 0.01) {
-      tmpStaffBot.set(0, 0, 0).applyMatrix4(staffPoleObj.matrixWorld);
-      tmpStaffTop.set(0, 900, 0).applyMatrix4(staffPoleObj.matrixWorld);
-      if (tmpStaffBot.y < 0.005 && tmpStaffTop.y > 0.01) {
-        const t = (0 - tmpStaffBot.y) / (tmpStaffTop.y - tmpStaffBot.y);
-        state.staffWaterX = lerp(tmpStaffBot.x, tmpStaffTop.x, t);
-        state.staffWaterZ = lerp(tmpStaffBot.z, tmpStaffTop.z, t);
-        state.staffSubDepth = Math.min(0.45, -tmpStaffBot.y);
+    if (staffPoleObj) {
+      tmpStaffTop.fromArray(strikePoint).applyMatrix4(staffPoleObj.matrixWorld);
+      state.staffTipX = tmpStaffTop.x;
+      state.staffTipY = tmpStaffTop.y;
+      state.staffTipZ = tmpStaffTop.z;
+
+      const gripY = -staffPoleObj.position.y;
+      tmpWorldVec.set(0, (gripY + 980) * 0.5, 0).applyMatrix4(staffPoleObj.matrixWorld);
+      state.staffMidX = tmpWorldVec.x;
+      state.staffMidY = tmpWorldVec.y;
+      state.staffMidZ = tmpWorldVec.z;
+
+      // The submerged end can change twice in a single moulinet.
+      if (!state.onBridge && state.wadeDepth > 0.01) {
+        tmpStaffBot.set(0, 0, 0).applyMatrix4(staffPoleObj.matrixWorld);
+        const low = tmpStaffBot.y < tmpStaffTop.y ? tmpStaffBot : tmpStaffTop;
+        const high = low === tmpStaffBot ? tmpStaffTop : tmpStaffBot;
+        if (low.y < 0 && high.y > 0) {
+          const t = -low.y / (high.y - low.y);
+          state.staffWaterX = lerp(low.x, high.x, t);
+          state.staffWaterZ = lerp(low.z, high.z, t);
+          state.staffSubDepth = Math.min(0.45, -low.y);
+        }
       }
     }
 
@@ -824,11 +853,20 @@ export function createPilgrim({
       state.footLVz = lerp(state.footLVz, (state.footLZ - prevLZ) / dt, Math.min(1, dt * 24));
       state.footRVx = lerp(state.footRVx, (state.footRX - prevRX) / dt, Math.min(1, dt * 24));
       state.footRVz = lerp(state.footRVz, (state.footRZ - prevRZ) / dt, Math.min(1, dt * 24));
+      const rawTipVx = (state.staffTipX - prevTipX) / dt;
+      const rawTipVy = (state.staffTipY - prevTipY) / dt;
+      const rawTipVz = (state.staffTipZ - prevTipZ) / dt;
+      state.staffTipVx = lerp(state.staffTipVx, rawTipVx, Math.min(1, dt * 28));
+      state.staffTipVz = lerp(state.staffTipVz, rawTipVz, Math.min(1, dt * 28));
+      state.staffTipSpeed = Math.hypot(state.staffTipVx, rawTipVy, state.staffTipVz);
     } else {
       state.footLVx = 0;
       state.footLVz = 0;
       state.footRVx = 0;
       state.footRVz = 0;
+      state.staffTipVx = 0;
+      state.staffTipVz = 0;
+      state.staffTipSpeed = 0;
     }
   };
 
@@ -839,7 +877,7 @@ export function createPilgrim({
     footShadows.forEach((plane, idx) => {
       const side = idx ? 'R' : 'L';
       const h = p['h' + side];
-      const lx = (idx ? -1 : 1) * p.width;
+      const lx = idx ? -p.width : p.width + p.stepX;
       const lz = p['z' + side] + 33 + 29 * p['foot' + side];
       plane.position.set(lx, 1.2, lz);
       plane.scale.set(168 + h, 266 + h, 1);
@@ -882,6 +920,13 @@ export function createPilgrim({
   updateFootShadowsAndFootfalls();
 
   const tmpPos = { x: 0, z: 0 };
+
+  const triggerStaffSwing = () => {
+    if (rig.motion.action === 'jump' || state.isAirborne) return false;
+    state.crouched = false;
+    rig.motion.attack();
+    return true;
+  };
 
   return {
     actor,
@@ -937,8 +982,18 @@ export function createPilgrim({
     get action() {
       return rig.motion.action;
     },
+    get swingStage() {
+      return rig.motion.stage;
+    },
+    get isSwinging() {
+      return rig.motion.action === 'swing';
+    },
     get lanternLight() {
       return lanternLight;
+    },
+
+    swingStaff() {
+      return triggerStaffSwing();
     },
 
     getFocusTarget(out = new T.Vector3()) {
@@ -947,7 +1002,7 @@ export function createPilgrim({
     },
 
     toggleCrouch() {
-      if (rig.motion.action === 'jump' || state.wadeDepth > DEEP_WATER_CROUCH_LIMIT) {
+      if (!rig.motion.canRecover || rig.motion.action === 'jump' || state.wadeDepth > DEEP_WATER_CROUCH_LIMIT) {
         return state.crouched;
       }
       state.crouched = !state.crouched;
@@ -956,7 +1011,7 @@ export function createPilgrim({
     },
 
     setCrouch(flag) {
-      if (rig.motion.action === 'jump') return;
+      if (!rig.motion.canRecover || rig.motion.action === 'jump') return;
       if (flag && state.wadeDepth > DEEP_WATER_CROUCH_LIMIT) {
         state.crouched = false;
         rig.play('stand');
@@ -1020,18 +1075,27 @@ export function createPilgrim({
       const sprinting = Boolean(input?.sprint) && moving;
       const jumpPressed = Boolean(input?.jump);
       const crouchToggled = Boolean(input?.toggleCrouch);
+      const swingPressed = Boolean(input?.swing);
 
       if (state.wadeDepth > DEEP_WATER_CROUCH_LIMIT) {
         state.crouched = false;
-      } else if (crouchToggled) {
+      } else if (crouchToggled && rig.motion.canRecover) {
         state.crouched = !state.crouched;
       }
-      if ((moving || jumpPressed) && state.crouched) {
+      if ((moving || jumpPressed || swingPressed) && state.crouched) {
         state.crouched = false;
       }
 
       const inJump = rig.motion.action === 'jump';
-      if (jumpPressed && (!inJump || rig.motion.phase > 0.85)) {
+      const swingHeld = Boolean(input?.swingHeld);
+      if (swingPressed && !jumpPressed && !inJump) {
+        if (moving && rig.motion.action !== 'swing') {
+          const targetYaw = Math.atan2(moveX / moveMag, moveZ / moveMag);
+          state.yaw += shortestAngleDelta(state.yaw, targetYaw) * 0.45;
+        }
+        triggerStaffSwing();
+      }
+      if (jumpPressed && rig.motion.canRecover && (!inJump || rig.motion.phase > 0.85)) {
         state.crouched = false;
         state.jumpStartGroundY = state.groundY;
         if (moving) {
@@ -1174,6 +1238,45 @@ export function createPilgrim({
             rig.play('stand');
           }
         }
+      } else if (rig.motion.action === 'swing') {
+        const motion = rig.motion;
+        const gate = motion.stage === 1 ? combo.sweep : motion.stage === 2 ? combo.cleave : durations.swing;
+        // Consume held input only at the end of this strike. A quick tap
+        // starts one strike; further edges buffer at most the next one.
+        if (swingHeld && motion.swingTime >= gate - 0.14) motion.attack();
+        const done = motion.stage === motion.limit && motion.swingTime >= gate - (motion.stage === 3 ? 0.08 : 1e-8);
+        const t = motion.swingTime + rig.nextStep(dt);
+        state.wasAirborne = state.isAirborne;
+        state.isAirborne = t > combo.release + 1e-8 && t < combo.touch - 1e-8;
+        state.jumpLift = slamFlight(t) * PILGRIM_SCALE;
+
+        if (done || ((moving || state.crouched) && motion.canRecover)) {
+          rig.play(moving ? (sprinting ? 'run' : 'walk') : state.crouched ? 'crouch' : 'stand');
+        } else if (state.isAirborne) {
+          if (!state.wasAirborne) {
+            state.jumpStartGroundY = state.groundY;
+            state.jumpDirX = Math.sin(state.yaw);
+            state.jumpDirZ = Math.cos(state.yaw);
+            state.jumpTakeoffSpeed = 2.55 * envSpeedFactor;
+            if (state.wadeDepth > 0.04) waterEffects?.notifyJumpSplash(state.x, state.z, state.wadeDepth, true);
+          }
+          desiredVx = state.jumpDirX * state.jumpTakeoffSpeed;
+          desiredVz = state.jumpDirZ * state.jumpTakeoffSpeed;
+        } else {
+          if (moving && t < combo.release) {
+            const yawErr = shortestAngleDelta(state.yaw, Math.atan2(moveX, moveZ));
+            targetSteerLead = clamp(yawErr * 0.45, -0.5, 0.5);
+            state.yaw += yawErr * Math.min(1, dt * 3.6 * turnRateScale);
+          }
+          // Plant the lead foot, advance behind the vertical blow, then
+          // push through both legs into a fixed-heading ballistic leap.
+          let drive = 0;
+          if (t > 0.1 && t < 0.37) drive = 0.75 * Math.sin(Math.PI * (t - 0.1) / 0.27);
+          if (t > 0.87 && t < 1.17) drive = 1.36 * Math.sin(Math.PI * (t - 0.87) / 0.3);
+          if (t > 1.78 && t <= combo.release) drive = 2.55 * smooth01((t - 1.78) / (combo.release - 1.78));
+          desiredVx = Math.sin(state.yaw) * drive * envSpeedFactor;
+          desiredVz = Math.cos(state.yaw) * drive * envSpeedFactor;
+        }
       } else {
         state.wasAirborne = state.isAirborne;
         state.isAirborne = false;
@@ -1217,7 +1320,7 @@ export function createPilgrim({
       const prevVx = state.vx;
       const prevVz = state.vz;
       const baseAccel = state.isAirborne ? 5.6 : moving ? 13.5 : 15.0;
-      const accelRate = baseAccel / addedMassFactor;
+      const accelRate = rig.motion.stage === 3 && state.isAirborne ? 1 / dt : baseAccel / addedMassFactor;
       state.vx = lerp(state.vx, desiredVx, Math.min(1, dt * accelRate));
       state.vz = lerp(state.vz, desiredVz, Math.min(1, dt * accelRate));
 
@@ -1240,7 +1343,9 @@ export function createPilgrim({
       state.standingRock = sup.rock;
 
       if (state.isAirborne) {
-        const airT = sat((rig.motion.phase - JUMP_RELEASE) / (JUMP_TOUCH - JUMP_RELEASE));
+        const airT = rig.motion.stage
+          ? sat((rig.motion.swingTime + rig.nextStep(dt) - combo.release) / (combo.touch - combo.release))
+          : sat((rig.motion.phase - JUMP_RELEASE) / (JUMP_TOUCH - JUMP_RELEASE));
         state.groundY = lerp(state.jumpStartGroundY, sup.y, smooth01(airT));
       } else {
         state.groundY = lerp(state.groundY, sup.y, Math.min(1, dt * 18));
@@ -1249,7 +1354,7 @@ export function createPilgrim({
       state.wadeDepth = waterDepthForSupportY(state.x, state.z, state.groundY, state.onBridge);
       state.justLanded = state.wasAirborne && !state.isAirborne;
       if (state.justLanded && state.wadeDepth > 0.03) {
-        waterEffects?.notifyJumpSplash(state.x, state.z, state.wadeDepth, false);
+        waterEffects?.notifyJumpSplash(state.x, state.z, state.wadeDepth, false, rig.motion.stage === 3);
       }
 
       // Capillary wet-line accumulation & fabric waterlogging transition
@@ -1332,13 +1437,14 @@ export function createPilgrim({
       });
 
       // Step motion -> environmental kinematics -> 2-bone IK -> cloth physics!
+      syncTransform();
       rig.step(dt * animRate);
       applyGarmentWaterBuoyancy(dt, fluidRelLocalX, fluidRelLocalZ, coupledWind.time);
 
-      syncTransform();
       updateLimbWorldKinematics(dt);
       updateFootShadowsAndFootfalls();
 
+      state.action = rig.motion.action;
       riceInteraction?.update(dt, state);
       waterEffects?.update(dt, state);
     },

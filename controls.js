@@ -91,6 +91,7 @@ export function attachControls({
 
   let pendingJump = false;
   let pendingCrouchToggle = false;
+  let pendingSwing = false;
 
   const syncOrbitEnabled = () => {
     orbit.enabled = mode === 'orbit' && !transition && viewState.rotDeg === 0;
@@ -751,9 +752,9 @@ export function attachControls({
     .touch-actions {
       position: absolute;
       right: calc(var(--safe-right, 0px) + 24px);
-      bottom: calc(var(--safe-bottom, 0px) + 22px);
-      width: 136px;
-      height: 106px;
+      bottom: calc(var(--safe-bottom, 0px) + 20px);
+      width: 150px;
+      height: 146px;
       pointer-events: none;
       transition: opacity 0.16s ease;
     }
@@ -814,13 +815,23 @@ export function attachControls({
     }
     .btn-touch-jump {
       right: 0;
-      bottom: 14px;
+      bottom: 4px;
       width: 66px;
       height: 66px;
     }
+    .btn-touch-swing {
+      right: 12px;
+      top: 0;
+      width: 58px;
+      height: 58px;
+    }
+    .btn-touch-swing svg {
+      width: 17px;
+      height: 17px;
+    }
     .btn-touch-crouch {
-      left: 4px;
-      bottom: 0;
+      left: 0;
+      bottom: 10px;
       width: 54px;
       height: 54px;
     }
@@ -868,8 +879,9 @@ export function attachControls({
       </div>
       <div class="hud-presets" id="hud-presets"></div>
       <div class="hud-actions-row" id="hud-actions-row">
-        <button class="hud-btn" id="btn-pointer-lock">锁定鼠标环顾</button>
-        <button class="hud-btn" id="btn-reset-spawn">回到起点<span class="hud-kbd" style="margin-left:4px;margin-right:0">⇧R</span></button>
+        <button class="hud-btn" id="btn-swing-staff" title="连按或长按出招 · 横扫 → 竖劈 → 跳劈">挥棍<span class="hud-kbd" style="margin-left:4px;margin-right:0">J</span></button>
+        <button class="hud-btn" id="btn-pointer-lock">锁定环顾</button>
+        <button class="hud-btn" id="btn-reset-spawn">起点<span class="hud-kbd" style="margin-left:4px;margin-right:0">⇧R</span></button>
       </div>
       <div class="hud-wind-row" id="hud-wind-row">
         <div class="hud-wind-head">
@@ -924,6 +936,10 @@ export function attachControls({
       <div class="joy-knob" id="joy-knob"></div>
     </div>
     <div class="touch-actions">
+      <button class="touch-action-btn btn-touch-swing" id="btn-touch-swing" type="button" aria-label="挥棍演武">
+        <svg viewBox="0 0 24 24"><path d="M5 19L19 5"/><path d="M14 4c4 1 6 3 7 7"/><path d="M3 14c1 4 3 6 7 7"/></svg>
+        <span>挥棍</span>
+      </button>
       <button class="touch-action-btn btn-touch-crouch" id="btn-touch-crouch" type="button" aria-label="切换蹲姿">
         <svg viewBox="0 0 24 24"><path d="M12 5a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z"/><path d="M9 10l3-2 4 3-3 3 3 5H9l-2-4 2-5Z"/></svg>
         <span>蹲姿</span>
@@ -946,6 +962,7 @@ export function attachControls({
   const btnPilgrim = hudRoot.querySelector('#btn-mode-pilgrim');
   const btnOrbit = hudRoot.querySelector('#btn-mode-orbit');
   const presetsEl = hudRoot.querySelector('#hud-presets');
+  const btnSwingStaff = hudRoot.querySelector('#btn-swing-staff');
   const btnPointerLock = hudRoot.querySelector('#btn-pointer-lock');
   const btnResetSpawn = hudRoot.querySelector('#btn-reset-spawn');
   const windRowEl = hudRoot.querySelector('#hud-wind-row');
@@ -964,6 +981,7 @@ export function attachControls({
   const joyBaseEl = touchLayer.querySelector('#joy-base');
   const joyKnobEl = touchLayer.querySelector('#joy-knob');
   const touchActionsEl = touchLayer.querySelector('.touch-actions');
+  const btnTouchSwing = touchLayer.querySelector('#btn-touch-swing');
   const btnTouchJump = touchLayer.querySelector('#btn-touch-jump');
   const btnTouchCrouch = touchLayer.querySelector('#btn-touch-crouch');
 
@@ -1088,6 +1106,7 @@ export function attachControls({
     orbitVelTheta = 0;
     orbitVelPhi = 0;
     follow.dragging = false;
+    btnTouchSwing.classList.remove('pressed');
     btnTouchJump.classList.remove('pressed');
     btnTouchCrouch.classList.remove('pressed');
   };
@@ -1204,6 +1223,7 @@ export function attachControls({
     pilgrim?.resetToSpawn();
     pendingJump = false;
     pendingCrouchToggle = false;
+    pendingSwing = false;
     const focus = pilgrim ? pilgrim.getFocusTarget(new T.Vector3()) : new T.Vector3(3.8, 2.2, 12.2);
     follow.yaw = (pilgrim ? pilgrim.yaw : -2.33) + Math.PI + 0.17;
     follow.pitch = 0.22;
@@ -1317,6 +1337,26 @@ export function attachControls({
     if (mobileDrawerOpen) setDrawerOpen(false);
   });
 
+  const startSwing = () => {
+    if ((transition ? transition.nextMode : mode) !== 'pilgrim') {
+      flyToPilgrim({ behindCharacter: false });
+    }
+    pendingSwing = true;
+    if (viewState.isTouchLayout) {
+      setDrawerOpen(false);
+    }
+  };
+  btnSwingStaff.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    btnSwingStaff.setPointerCapture(e.pointerId);
+    btnSwingStaff.classList.add('pressed');
+    startSwing();
+  });
+  btnSwingStaff.addEventListener('lostpointercapture', () => btnSwingStaff.classList.remove('pressed'));
+  btnSwingStaff.addEventListener('click', (e) => {
+    if (e.detail === 0) startSwing(); // keyboard and assistive activation
+  });
+
   btnPointerLock.addEventListener('click', () => {
     if (mode !== 'pilgrim') {
       flyToPilgrim({ behindCharacter: false });
@@ -1425,6 +1465,28 @@ export function attachControls({
     btnTouchCrouch.classList.add('pressed');
   };
 
+  const triggerTouchSwing = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (mobileDrawerOpen) setDrawerOpen(false);
+    const effective = transition ? transition.nextMode : mode;
+    if (effective !== 'pilgrim') return;
+    if (transition?.nextMode === 'pilgrim') {
+      setMode('pilgrim', {
+        preservePose: false,
+        pos: transition.toPos,
+        target: transition.toTarget,
+      });
+    }
+    pendingSwing = true;
+    btnTouchSwing.classList.add('pressed');
+  };
+
+  btnTouchSwing.addEventListener('pointerdown', triggerTouchSwing);
+  btnTouchSwing.addEventListener('pointerup', () => btnTouchSwing.classList.remove('pressed'));
+  btnTouchSwing.addEventListener('pointercancel', () => btnTouchSwing.classList.remove('pressed'));
+  btnTouchSwing.addEventListener('pointerleave', () => btnTouchSwing.classList.remove('pressed'));
+
   btnTouchJump.addEventListener('pointerdown', triggerTouchJump);
   btnTouchJump.addEventListener('pointerup', () => btnTouchJump.classList.remove('pressed'));
   btnTouchJump.addEventListener('pointercancel', () => btnTouchJump.classList.remove('pressed'));
@@ -1457,12 +1519,14 @@ export function attachControls({
     // Hide desktop pointer-lock button in touch layout
     btnPointerLock.style.display = !isTouch && effectiveMode === 'pilgrim' ? '' : 'none';
     crosshair.classList.toggle('visible', !isTouch && effectiveMode === 'pilgrim' && follow.pointerLocked);
-    btnPointerLock.textContent = follow.pointerLocked ? '已锁定鼠标 (Esc)' : '锁定鼠标环顾';
+    btnPointerLock.textContent = follow.pointerLocked ? '已锁定 (Esc)' : '锁定环顾';
 
     // Touch controls layer visible only in touch layout + pilgrim mode
     touchLayer.classList.toggle('visible', isTouch && effectiveMode === 'pilgrim');
     touchActionsEl.classList.toggle('drawer-obscured', isTouch && mobileDrawerOpen);
     btnTouchCrouch.classList.toggle('active', Boolean(pilgrim?.crouched));
+    btnTouchSwing.classList.toggle('active', Boolean(pilgrim?.isSwinging));
+    btnSwingStaff.classList.toggle('active', Boolean(pilgrim?.isSwinging));
 
     // Device / orientation buttons
     btnTouchMode.classList.toggle('active', isTouch);
@@ -1493,7 +1557,7 @@ export function attachControls({
         tipsEl.innerHTML =
           '<b>左半屏摇杆</b> 移动（轻推慢走拂穗 · <b>推至外圈</b>自动奔跑）<br>' +
           '<b>右半屏划动</b> 转视角 · <b>双指捏合</b> 缩放 · <b>双击右半屏</b> 视角回正<br>' +
-          '<b>右下角</b> 跳跃过石与切换蹲姿看稻浪';
+          '<b>右下角</b> 挥棍（连按或长按三段）、跳跃过石与切换蹲姿';
       }
     } else if (effectiveMode === 'orbit') {
       tipsEl.innerHTML =
@@ -1502,8 +1566,8 @@ export function attachControls({
     } else {
       tipsEl.innerHTML =
         '<b>WASD / 方向键</b> 移动（压稻浪 · 涉溪登石 · 过木桥）· <b>Shift</b> 奔跑<br>' +
-        '<b>Space</b> 跳跃 · <b>C</b> 切换蹲姿看稻穗 · <b>拖拽 / 滚轮</b> 环绕缩放<br>' +
-        '<b>F</b> 切自由轨道 · <b>R</b> 鸟瞰全景 · <b>⇧R</b> 回到起点';
+        '<b>J</b> 挥棍（连按或长按三段）· <b>Space</b> 跳跃 · <b>C</b> 切换蹲姿<br>' +
+        '<b>拖拽 / 滚轮</b> 环绕缩放 · <b>F</b> 切自由轨道 · <b>R</b> 鸟瞰 · <b>⇧R</b> 起点';
     }
   }
 
@@ -1950,6 +2014,16 @@ export function attachControls({
         }
         pendingJump = true;
       }
+      if ((code === 'KeyJ' || code === 'KeyK') && (mode === 'pilgrim' || transition?.nextMode === 'pilgrim')) {
+        if (transition?.nextMode === 'pilgrim') {
+          setMode('pilgrim', {
+            preservePose: false,
+            pos: transition.toPos,
+            target: transition.toTarget,
+          });
+        }
+        pendingSwing = true;
+      }
       if (code === 'KeyC' && (mode === 'pilgrim' || transition?.nextMode === 'pilgrim')) {
         if (transition?.nextMode === 'pilgrim') {
           setMode('pilgrim', {
@@ -2000,6 +2074,12 @@ export function attachControls({
   let lastTime = performance.now();
   let hudTick = 0;
   let lastKnownCrouched = Boolean(pilgrim?.crouched);
+  let lastKnownSwinging = Boolean(pilgrim?.isSwinging);
+  let swingFrame = 0;
+  let cleaveFrame = 0;
+  let chargeFrame = 0;
+  let lastStage = 0;
+  const strikeNames = ['挥棍', '横扫', '竖劈', '跳劈'];
 
   const animate = (now) => {
     requestAnimationFrame(animate);
@@ -2050,6 +2130,8 @@ export function attachControls({
         sprint: keySprint || joySprint,
         jump: pendingJump,
         toggleCrouch: pendingCrouchToggle,
+        swing: pendingSwing,
+        swingHeld: keys.has('KeyJ') || keys.has('KeyK') || btnTouchSwing.classList.contains('pressed') || btnSwingStaff.classList.contains('pressed'),
       };
 
       // Soft horizontal camera auto-follow during single-handed touch joystick steering
@@ -2069,18 +2151,33 @@ export function attachControls({
 
       pendingJump = false;
       pendingCrouchToggle = false;
+      pendingSwing = false;
     } else {
       pendingJump = false;
       pendingCrouchToggle = false;
+      // A HUD strike can initiate the flight back from orbit view.
+      if (transition?.nextMode !== 'pilgrim') pendingSwing = false;
     }
 
     pilgrim?.update(dt, pilgrimInput);
 
-    // Keep mobile crouch button highlight immediately synced with Pilgrim crouch state
+    // Keep mobile crouch & swing button highlights immediately synced with Pilgrim state
     const liveCrouched = Boolean(pilgrim?.crouched);
     if (liveCrouched !== lastKnownCrouched) {
       lastKnownCrouched = liveCrouched;
       btnTouchCrouch.classList.toggle('active', liveCrouched);
+    }
+    const liveSwinging = Boolean(pilgrim?.isSwinging);
+    const stage = pilgrim?.swingStage ?? 0;
+    if (stage !== lastStage) {
+      lastStage = stage;
+      btnSwingStaff.firstChild.nodeValue = strikeNames[stage];
+      btnTouchSwing.querySelector('span').textContent = strikeNames[stage];
+    }
+    if (liveSwinging !== lastKnownSwinging) {
+      lastKnownSwinging = liveSwinging;
+      btnTouchSwing.classList.toggle('active', liveSwinging);
+      btnSwingStaff.classList.toggle('active', liveSwinging);
     }
 
     // 3. Update active camera controller
@@ -2166,13 +2263,33 @@ export function attachControls({
       } else {
         desiredFocus.copy(follow.focus);
       }
+      // Give the extended crook room on both sides. Keep manual yaw and
+      // zoom untouched and centre the turn in the space beside the HUD.
+      swingFrame = lerp(swingFrame, liveSwinging ? 1 : 0, 1 - Math.exp(-dt * (liveSwinging ? 12 : 6)));
+      // Shift over the staff-side shoulder for the sagittal strikes,
+      // without changing player heading, movement axes or orbit settings.
+      cleaveFrame = lerp(cleaveFrame, stage >= 2 ? 1 : 0, 1 - Math.exp(-dt * 5.2));
+      // Look slightly up into the lift so both hands clear the crown
+      // in projection. The horizon settles again before the landing.
+      const charge = stage === 3 ? pilgrim.rig.motion.value.charge : 0;
+      chargeFrame = lerp(chargeFrame, charge, 1 - Math.exp(-dt * 12));
+      const viewYaw = follow.yaw - 0.31 * cleaveFrame - 0.65 * chargeFrame;
+      const sidePanel = !viewState.isTouchLayout && !desktopHudHidden;
+      const panelWidth = sidePanel ? panelEl.offsetWidth : 0;
+      const freeWidth = Math.max(viewState.logicalW * 0.6, viewState.logicalW - panelWidth - 32);
+      const minDist = Math.max(4.65, 6.2 * viewState.logicalH / freeWidth);
+      const distance = lerp(follow.dist, Math.max(minDist, follow.dist), swingFrame);
+      const pan = sidePanel ? swingFrame * Math.min(1.06, 0.43 * distance * panelWidth / viewState.logicalH) : 0;
+      desiredFocus.x -= Math.cos(viewYaw) * pan;
+      desiredFocus.z += Math.sin(viewYaw) * pan;
+      desiredFocus.y += 0.12 * swingFrame + (stage === 3 ? 0.52 * pilgrim.jumpLift : 0) + 0.15 * chargeFrame;
       follow.focus.lerp(desiredFocus, clamp(dt * 14, 0, 1));
 
       const targetCamPos = computeFollowCameraPos(
         follow.focus,
-        follow.yaw,
-        follow.pitch,
-        follow.dist
+        viewYaw,
+        follow.pitch + 0.15 * swingFrame + 0.19 * cleaveFrame - 0.43 * chargeFrame,
+        distance
       );
       camera.position.lerp(targetCamPos, clamp(dt * 16, 0, 1));
       const safeFloor = surfaceHeight(camera.position.x, camera.position.z) + 0.36;

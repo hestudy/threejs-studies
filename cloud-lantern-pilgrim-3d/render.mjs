@@ -77,7 +77,7 @@ try{
     ],{stdio:['pipe','ignore','pipe']})
     let ffErr=''
     ff.stderr.on('data',d=>{ffErr+=d.toString()})
-    const totalFrames=actions?330:180
+    const totalFrames=actions?432:180
     for(let i=0;i<totalFrames;i++){
       // Timeline (6s @ 30fps): 0..1.2s Calm gravity settle -> 1.2..2.6s Breeze -> 2.6..4.4s Gale + Gust -> 4.4..6.0s Calm gravity return
       const sec=i/30
@@ -106,7 +106,7 @@ try{
     await check()
     await page.locator('[data-view=actions]').click()
     const controls=async()=>{
-      const names=['stand','walk','run','jump','crouch']
+      const names=['stand','walk','run','jump','crouch','swing']
       const assertActive=async action=>{
         const active=page.locator('[data-action][aria-pressed=true]')
         if(await active.count()!==1||await active.getAttribute('data-action')!==action)throw Error('Action failed '+action)
@@ -117,7 +117,7 @@ try{
         await page.locator('[data-action='+action+']').click()
         await assertActive(action)
       }
-      for(const i of [2,4,1,5,3]){
+      for(const i of [2,4,6,1,5,3]){
         await page.keyboard.press(String(i));await assertActive(names[i-1])
       }
       for(const id of ['wind','gust','sky','spin','spin','sky','wire','wire','wind','wind']){
@@ -152,7 +152,7 @@ try{
     await page.locator('[data-view=hero]').click()
     await page.evaluate(()=>new Promise(requestAnimationFrame))
     await check()
-    console.log('Interactive controls • Actions, 1–5, Wind, Gust, lighting, orbit, mobile 390 × 844 • WebGL 0, no errors')
+    console.log('Interactive controls • Actions, 1–6, Wind, Gust, lighting, orbit, mobile 390 × 844 • WebGL 0, no errors')
     await page.goto(url+'?render=1&view=actions&action=stand&wind=calm',{timeout:120000})
     await page.waitForFunction(()=>window.done,null,{timeout:120000})
     const measurements=await page.evaluate(async()=>{

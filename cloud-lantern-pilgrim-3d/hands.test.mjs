@@ -6,7 +6,8 @@ import {V} from './sculpt.js'
 import {halo} from './materials.js'
 import {staff} from './prop.js'
 import {hand,gripHeight,openHandFrame} from './hands.js'
-import {riggedCharacter} from './rig.js'
+import {riggedCharacter,handSpacing} from './rig.js'
+import {combo,durations} from './motions.js'
 
 // The lamp's sprite and material identities suffice without a DOM or WebGL.
 const m=new Proxy({},{get:(cache,name)=>cache[name]??=new T.MeshStandardMaterial({name})})
@@ -120,7 +121,7 @@ test('every grip triangle clears the shaft and all five pads and palm make conta
 })
 
 test('the animated grip stays on the shaft and the thumb stays off the four-finger hinge',()=>{
-  const {root,step,play}=riggedCharacter(m)
+  const {root,step,play,joints,motion}=riggedCharacter(m)
   const axis=root.getObjectByName('Grip axis')
   const left=root.getObjectByName('grip hand'),right=root.getObjectByName('relaxed hand')
   const {position,skinWeight}=right.geometry.attributes
@@ -142,14 +143,75 @@ test('the animated grip stays on the shaft and the thumb stays off the four-fing
   assert.ok(thumb>100&&fingers>100)
   const pads=vertices(grip).map((point,i)=>({point,i})).filter(({point})=>Math.hypot(point.x,point.z)<14)
   assert.ok(pads.length>100)
-  for(const action of ['stand','walk','run','jump','crouch']){
+  const pole=axis.getObjectByName('Starlight • traveller’s crook')
+  const identity=new T.Quaternion(),previousRoll=new T.Quaternion(),previousRight=new T.Quaternion()
+  for(const action of ['stand','walk','run','jump','crouch','swing']){
     play(action)
     step(.72,false)
-    root.updateMatrixWorld(true)
-    local.copy(axis.matrixWorld).invert()
-    for(const {point,i} of pads){
-      left.getVertexPosition(i,v).applyMatrix4(local)
-      assert.ok(v.distanceTo(point)<.0001,action+' grip drift')
+    const frames=action==='swing'?Math.round(60*durations.swing):1
+    for(let f=0;f<frames;f++){
+      if(f>0)step(1/60,false)
+      root.updateMatrixWorld(true)
+      const height=gripHeight-motion.value.slide
+      assert.ok(height>195&&height<=gripHeight,'grip left the walnut track')
+      if(action!=='swing')assert.equal(height,gripHeight)
+      if(action==='swing'){
+        assert.ok(joints.wristL.quaternion.angleTo(identity)<1.22,'wrist overflexion')
+        assert.ok(joints.wristR.quaternion.angleTo(identity)<1.22,'rear wrist overflexion')
+        if(f>0)assert.ok(joints.forearmL.quaternion.angleTo(previousRoll)<.45,'abrupt forearm roll')
+        if(f>0)assert.ok(joints.forearmR.quaternion.angleTo(previousRight)<.5,'abrupt rear forearm roll')
+        previousRoll.copy(joints.forearmL.quaternion)
+        previousRight.copy(joints.forearmR.quaternion)
+        local.copy(pole.matrixWorld).invert().multiply(right.matrixWorld)
+        if(motion.value.twoHand>0){
+          // Include the approach and release. Check the skinned, morphed
+          // fingers, not just the two IK targets.
+          for(let i=0;i<position.count;i+=13){
+            right.getVertexPosition(i,v).applyMatrix4(local)
+            if(v.y>=65&&v.y<=820)assert.ok(Math.hypot(v.x,v.z)>=13.2,'rear hand crossed walnut')
+          }
+        }
+        if(motion.value.twoHand===1){
+          const rear=height-handSpacing
+          assert.ok(rear>140,'rear grip on brass stop')
+          for(const {point,i} of pads){
+            right.getVertexPosition(i,v).applyMatrix4(local)
+            assert.ok(Math.abs(v.y-rear-point.y)<.001,'rear grip slid along shaft')
+            const r=Math.max(13.24,Math.hypot(point.x,point.z))
+            assert.ok(Math.abs(Math.hypot(v.x,v.z)-r)<.001,'rear grip lifted off shaft')
+          }
+        }
+      }
+      // A detached shaft would still pass a wrist-only test.
+      local.copy(pole.matrixWorld).invert().multiply(left.matrixWorld)
+      for(const {point,i} of pads){
+        left.getVertexPosition(i,v).applyMatrix4(local)
+        v.y-=height
+        assert.ok(v.distanceTo(point)<.0001,action+' grip drift')
+      }
     }
+  }
+})
+
+test('ending on the cleave opens the rear hand before the staff rolls upright',()=>{
+  const {root,joints,motion,step,play}=riggedCharacter(m)
+  const rod=root.getObjectByName('Starlight • traveller’s crook')
+  const local=new T.Matrix4(),head=V(),nearest=V(),axis=new T.Line3(V(),V(0,990,0))
+  for(const target of ['stand','walk','run']){
+    play('swing')
+    step(combo.cleave,false)
+    const roll=joints.forearmR.quaternion.clone()
+    play(target)
+    for(let i=0;i<28;i++){
+      step(1/60,false)
+      root.updateMatrixWorld(true)
+      assert.ok(roll.angleTo(joints.forearmR.quaternion)<.5,target+' rear wrist reversal')
+      roll.copy(joints.forearmR.quaternion)
+      local.copy(rod.matrixWorld).invert()
+      head.setFromMatrixPosition(joints.head.matrixWorld).applyMatrix4(local)
+      axis.closestPointToPoint(head,true,nearest)
+      assert.ok(head.distanceTo(nearest)>142,target+' shaft crossed the head')
+    }
+    assert.equal(motion.value.twoHand,0)
   }
 })

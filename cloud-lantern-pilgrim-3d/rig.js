@@ -5,7 +5,8 @@ import {V,group,loft,plume,smooth,sat,sin,cos} from './sculpt.js'
 import {tunic,sleeve,boot} from './character.js'
 import {portrait} from './portrait.js'
 import {cape} from './cape.js'
-import {staff} from './prop.js'
+import {staff,crookPath} from './prop.js'
+import {staffTrail} from './staff-trail.js'
 import {hand,gripHeight,openHandFrame} from './hands.js'
 import {Locomotion} from './motions.js'
 import {WindSimulation} from './physics.js'
@@ -45,7 +46,10 @@ function skeleton(root){
     joint(ankle,'toe'+id,0,ballY-ankleY,ballZ)
     const shoulder=joint(chest,'shoulder'+id,77*s,52,0)
     const elbow=joint(shoulder,'elbow'+id,49*s,-130,20)
-    const wrist=joint(elbow,'wrist'+id,46*s,-151,24)
+    // The radius turns inside the loose cuff. Keep this axial motion
+    // separate from wrist flexion so the hand mesh cannot pinch shut.
+    const forearm=joint(elbow,'forearm'+id,0,0,0)
+    const wrist=joint(forearm,'wrist'+id,46*s,-151,24)
     if(s<0){
       // Pivot on the second/third metacarpal bridge. This places the
       // hand's collision guide on the thumb side of the resting arc.
@@ -119,6 +123,40 @@ function legs(root,m,j,skin){
   }
   return tread
 }
+// The open and closed hand sculpts share the same subdivision cage. Use
+// the actual fitted grip as a morph, mirrored about the shaft in wrist
+// bind space. The proximal forearm stays inside the original sleeve.
+export const handSpacing=78
+function gripMorph(palm,closed,rest,wrist){
+  const geo=palm.geometry,v=V(),open=V(),local=V(),socket=V(42,-23,-8)
+  const frame=openHandFrame().invert()
+  // Unroll the phalanges along the tangent before the pole enters the
+  // web. The intermediate arc keeps the tips outside the wood as they
+  // curl. Direct interpolation from the relaxed hand cuts across the rod.
+  const limits=[0,1.7,Math.PI*2],shapes=limits.map(()=>geo.clone())
+  for(let i=0;i<closed.count;i++){
+    open.fromBufferAttribute(geo.attributes.position,i)
+    local.set(-open.x,open.y,open.z).applyMatrix4(frame)
+    const x=-closed.getX(i),y=closed.getY(i),z=closed.getZ(i)
+    const radius=Math.hypot(x,z),r=Math.max(13.24,radius)
+    let angle=Math.atan2(-x,-z)
+    // The opposing thumb and the long fingers meet at the polar seam.
+    if(angle< -1.6&&local.y>61)angle+=2*Math.PI
+    if(angle>1.6&&local.x< -21&&local.z>5&&local.y<=61)angle-=2*Math.PI
+    const join=smooth((open.y-wrist.y)/35)*smooth((open.distanceTo(wrist)-27)/48)
+    for(let k=0;k<3;k++){
+      const arc=Math.min(angle,limits[k])
+      const radiusAt=r+(k===2?0:10*smooth((39-radius)/15))
+      const length=(angle-arc)*18
+      v.set(-sin(arc)*radiusAt-cos(arc)*length,y,-cos(arc)*radiusAt+sin(arc)*length)
+      v.sub(socket).applyQuaternion(rest).add(wrist).lerp(open,join)
+      shapes[k].attributes.position.setXYZ(i,v.x,v.y,v.z)
+    }
+  }
+  for(const shape of shapes)shape.computeVertexNormals()
+  for(const attr of ['position','normal'])geo.morphAttributes[attr]=shapes.map(g=>g.attributes[attr])
+}
+
 function arms(root,m,j,skin){
   const gripAxis=group(null,'Grip axis',262,867,272)
   gripAxis.rotation.set(0,-.82,-.237,'YXZ')
@@ -130,6 +168,9 @@ function arms(root,m,j,skin){
   const socket=V(-42,-23,-8)
   const original=socket.clone().applyMatrix4(gripAxis.matrix).sub(V(121,753,81))
   const rest=align(Q(),original,j.wristL.position).multiply(gripAxis.quaternion)
+  const restR=new T.Quaternion(rest.x,-rest.y,-rest.z,rest.w)
+  const closed=grip.geometry.attributes.position.clone()
+  let rightHand
   gripAxis.position.copy(socket).negate().applyQuaternion(rest)
   gripAxis.quaternion.copy(rest)
   j.wristL.add(gripAxis)
@@ -154,9 +195,10 @@ function arms(root,m,j,skin){
       })
     }
     const palm=s===1?grip:hand(g,m,'relaxed',s)
-    const bones=[shoulder,elbow,wrist]
+    if(s<0)gripMorph(palm,closed,restR,wrist.getWorldPosition(V()))
+    const bones=[shoulder,j['forearm'+id],wrist]
     if(s<0)bones.push(j.fingersR)
-    bind(root,skin,palm,bones,(x,y,z)=>{
+    const bound=bind(root,skin,palm,bones,(x,y,z)=>{
       const dist=forearm(x,y,z),end=dist-wrist.position.length()
       const a=.28*smooth((38-dist)/50),w=smooth((end+58)/54)
       if(s>0)return [a,1-a-w,w]
@@ -168,8 +210,9 @@ function arms(root,m,j,skin){
       const f=smooth((local.y-35+7*ulnar)/30)*(1-thumb)
       return [a,1-a-w,w-f,f]
     })
+    if(s<0)rightHand=bound
   }
-  return {rest,curlAxis}
+  return {rest,restR,curlAxis,rod,rightHand}
 }
 
 function clothes(root,m,j){
@@ -220,7 +263,61 @@ function localRotation(bone,parent,rotation){
 function articulation(j,tread,grip){
   const body=Q(),waist=Q(),trunk=Q(),neck=Q(),upper=Q(),lower=Q(),tmp=Q(),handle=Q()
   const pole=V(),first=V(),second=V(),hinge=V(),lateral=V(),origin=V(),targetL=V()
-  const offsetL=V(),up=V(),socket=V(-42,-23,-8),inverseGrip=grip.rest.clone().invert()
+  const offsetL=V(),up=V(),probe=V(),socket=V(-42,-23,-8),inverseGrip=grip.rest.clone().invert()
+  const rollAxis=j.wristL.position.clone().normalize()
+  const rollR=j.wristR.position.clone().normalize()
+  const shoulders=V(),rear=V(),radial=V(),tangent=V(),shaft=V(),targetR=V()
+  const preload=Q(),preAxis=V(),scapula=V()
+  // Rotate the reference frame up with the arms. The shortest rotation
+  // from a hanging bind pose becomes singular directly above the shoulder.
+  function lifted(q,bone,direction){
+    return align(q,preAxis.copy(bone.position).applyQuaternion(preload),direction).multiply(preload)
+  }
+  const handFrame=new T.Matrix4(),palmR=Q(),inverseR=grip.restR.clone().invert()
+  const upperR=Q(),lowerR=Q(),desired=Q(),aim=Q()
+  const socketRoll=turn(Q(),0,-Math.atan2(8,42))
+  // Solve in model space relative to the right shoulder. Derive the rear
+  // grip from the *solved* left wrist and the floor-corrected shaft.
+  function rearHand(p){
+    const w=smooth(p.twoHand/.86)
+    const ready=smooth((p.twoHand-.32)/.27),curl=smooth((p.twoHand-.85)/.15)
+    const shape=grip.rightHand.morphTargetInfluences
+    shape[0]=ready*(1-curl)**2
+    shape[1]=ready*2*curl*(1-curl)
+    shape[2]=ready*curl*curl
+    j.forearmR.quaternion.identity()
+    if(w<=0)return
+    shaft.set(0,1,0).applyQuaternion(handle)
+    rear.copy(socket).negate().applyQuaternion(handle).add(first).add(second)
+      .add(shoulders).addScaledVector(shaft,-handSpacing)
+    // Face the palm in towards the wood, with the ulna outside the
+    // return path. The contact frame follows the lever through the apex.
+    pole.set(-1,-.65+.82*p.charge,-.18+.39*p.charge)
+    radial.copy(rear).negate().addScaledVector(pole,355).projectOnPlane(shaft).normalize()
+    tangent.crossVectors(radial,shaft)
+    palmR.setFromRotationMatrix(handFrame.makeBasis(radial,shaft,tangent)).multiply(socketRoll)
+    targetR.set(42,-23,-8).applyQuaternion(palmR).add(rear)
+    // Let the scapula glide forward before the elbow reaches lockout.
+    const reach=targetR.length(),excess=reach-282
+    if(excess>0){
+      scapula.copy(targetR).multiplyScalar(w*excess**2/((excess+14)*reach))
+      targetR.sub(scapula)
+      j.shoulderR.position.add(scapula.applyQuaternion(tmp.copy(trunk).invert()))
+    }
+    twoBone(first,second,origin,targetR,pole,j.elbowR.position.length(),j.wristR.position.length())
+    // Blend the shoulder, forearm and local flexion independently.
+    // A world-space hand slerp can reverse sign as the elbow passes 180°.
+    upperR.slerp(lifted(tmp,j.elbowR,first),w)
+    const ik=lifted(aim,j.wristR,second)
+    lowerR.slerp(ik,w)
+    localRotation(j.shoulderR,trunk,upperR)
+    localRotation(j.elbowR,upperR,lowerR)
+    const hand=tmp.copy(ik).invert().multiply(palmR).multiply(inverseR)
+    const dot=hand.x*rollR.x+hand.y*rollR.y+hand.z*rollR.z
+    const twist=desired.set(rollR.x*dot,rollR.y*dot,rollR.z*dot,hand.w).normalize()
+    j.forearmR.quaternion.slerp(twist,w)
+    j.wristR.quaternion.slerp(twist.invert().multiply(hand),w)
+  }
   const targets=sides.map(([id,s])=>({hip:j['hip'+id],id,s,offset:V(),target:V(),pitch:0,bend:0}))
   return function articulate(p){
     const pelvis=j.pelvis.position
@@ -231,7 +328,7 @@ function articulation(j,tread,grip){
       const {hip,id,s,offset,target}=leg
       leg.pitch=p['foot'+id];leg.bend=p['toe'+id]
       offset.copy(hip.position).applyQuaternion(body)
-      target.set(s*p.width,support(tread,leg.pitch,leg.bend)+p['h'+id],p['z'+id])
+      target.set(s*p.width+(s>0?p.stepX:0),support(tread,leg.pitch,leg.bend)+p['h'+id],p['z'+id])
       const dx=p.x+offset.x-target.x,dz=p.z+offset.z-target.z
       // Limit reach at the pelvis, never lengthen a leg or lift a planted foot.
       pelvis.y=Math.min(pelvis.y,target.y-offset.y+Math.sqrt((thigh+shin-1.6)**2-dx*dx-dz*dz))
@@ -263,36 +360,67 @@ function articulation(j,tread,grip){
     localRotation(j.chest,waist,trunk)
     localRotation(j.neck,trunk,neck)
     localRotation(j.head,neck,turn(tmp,p.nod,p.look,p.tip))
-    j.shoulderR.position.set(-77,52+p.liftR,p.protractR)
-    j.shoulderL.position.set(77,52+p.liftL,p.protractL)
+    turn(preload,-1.56*p.charge)
+    j.shoulderR.position.set(-77-32*p.charge,52+p.liftR,p.protractR)
+    j.shoulderL.position.set(77+32*p.charge,52+p.liftL,p.protractL)
     turn(upper,p.arm,p.sweep,-p.spread)
     lower.copy(upper).multiply(turn(tmp,-p.bend,0,p.inward))
     localRotation(j.shoulderR,trunk,upper)
     localRotation(j.elbowR,upper,lower)
     j.wristR.rotation.set(p.wrist,p.pronate,p.deviate)
-    j.fingersR.quaternion.setFromAxisAngle(grip.curlAxis,1.22*p.fingers)
+    j.fingersR.quaternion.setFromAxisAngle(grip.curlAxis,1.22*p.fingers*(1-p.twoHand))
+    upperR.copy(upper);lowerR.copy(lower)
+    shoulders.subVectors(j.shoulderL.position,j.shoulderR.position).applyQuaternion(trunk)
     const shoulderY=pelvis.y+offsetL.copy(j.spine.position).applyQuaternion(body).y+
       offsetL.copy(j.chest.position).applyQuaternion(waist).y+offsetL.copy(j.shoulderL.position).applyQuaternion(trunk).y
-    twoBone(first,second,origin,targetL.set(p.reach,p.raise,p.forward),pole.set(p.elbowOut,-1,p.elbowBack),
+    targetL.set(p.reach,p.raise,p.forward)
+    if(p.guide>0){
+      // During the shared lift, choreograph the centre of the front
+      // fist relative to the moving shoulder girdle, not either elbow.
+      turn(handle,p.staff,0,p.out,'ZXY').multiply(turn(tmp,0,p.hook))
+      probe.copy(socket).applyQuaternion(handle).addScaledVector(shoulders,-.5)
+      probe.x+=p.gripX;probe.y+=p.gripY;probe.z+=p.gripZ
+      targetL.lerp(probe,p.guide)
+    }
+    twoBone(first,second,origin,targetL,pole.set(p.elbowOut,-1+p.charge*.86,p.elbowBack),
       j.elbowL.position.length(),j.wristL.position.length())
-    const lift=align(upper,j.elbowL.position,first),carry=align(lower,j.wristL.position,second)
+    const lift=lifted(upper,j.elbowL,first),carry=lifted(lower,j.wristL,second)
     localRotation(j.shoulderL,trunk,lift)
     localRotation(j.elbowL,lift,carry)
     // Incline the full-length pole outboard whenever compression lowers the
     // hand. Solve for the ferrule instead of translating the hand off its grip.
+    const gripY=gripHeight-p.slide
+    grip.rod.position.y=-gripY
     let out=p.out
     turn(handle,p.staff,0,out,'ZXY').multiply(turn(tmp,0,p.hook))
-    up.set(0,gripHeight,0).add(socket).applyQuaternion(handle)
+    up.set(0,gripY,0).add(socket).applyQuaternion(handle)
     const height=shoulderY+first.y+second.y-12
     // Round the approach to the floor over the last few centimetres. Use
     // the solved wrist, including any reach limit, as the actual pivot.
-    const gap=height-up.y
+    let gap=height-up.y
+    // When the weapon inverts, support the underside of the actual brass
+    // curve. Its lowest point changes with bearing, especially on a cancel.
+    if(p.slide>0&&cos(p.staff)*cos(out)<0){
+      for(const [x,y,z,r] of crookPath){
+        probe.set(-x,gripY-y,-z).add(socket).applyQuaternion(handle)
+        const clearance=height-probe.y-r
+        if(clearance<gap){gap=clearance;up.copy(probe)}
+      }
+    }
     if(gap<18){
-      const limit=gap< -18?height:up.y-(18-gap)**2/72
-      out+=Math.acos(sat(limit/Math.hypot(up.x,up.y)))-Math.atan2(-up.x,up.y)
+      const limit=gap< -18?up.y+gap:up.y-(18-gap)**2/72
+      const angle=Math.atan2(-up.x,up.y)
+      const correction=Math.acos(sat(limit/Math.hypot(up.x,up.y)))
+      out+=(angle<0?-correction:correction)-angle
       turn(handle,p.staff,0,out,'ZXY').multiply(turn(tmp,0,p.hook))
     }
-    localRotation(j.wristL,carry,handle.multiply(inverseGrip))
+    // Swing/twist decomposition in the forearm bind frame. The radius
+    // rolls about its own axis, leaving the solved grip and IK end fixed.
+    const hand=tmp.copy(carry).invert().multiply(handle).multiply(inverseGrip)
+    const dot=hand.x*rollAxis.x+hand.y*rollAxis.y+hand.z*rollAxis.z
+    const roll=j.forearmL.quaternion.set(rollAxis.x*dot,rollAxis.y*dot,rollAxis.z*dot,hand.w).normalize()
+    j.wristL.quaternion.copy(roll).invert().multiply(hand)
+    rearHand(p)
   }
 }
 
@@ -303,6 +431,7 @@ export function riggedCharacter(m,action='stand',wind=new WindSimulation('calm')
   const costume=clothes(root,m,joints)
   const articulate=articulation(joints,tread,grip)
   const motion=new Locomotion(action)
+  const trail=staffTrail(root,grip.rod)
   const simulate=actionPhysics(root,m,joints,costume,wind)
   // Keep the phase, socket derivatives and all material history on the
   // same clock regardless of render cadence. Carry partial ticks forward.
@@ -312,14 +441,17 @@ export function riggedCharacter(m,action='stand',wind=new WindSimulation('calm')
     const p=motion.step(dt)
     articulate(p)
     simulate(p,dt,display)
+    trail(p,dt,display)
   }
+  // The field reads the same fixed-tick clock before projecting collisions.
+  const tickCount=dt=>Math.floor((remainder+dt)/tick+1e-9)
+  const nextStep=dt=>tickCount(dt)*tick
   function step(dt,display=true){
     if(!Number.isFinite(dt)||dt<0)return
-    remainder+=dt
-    const steps=Math.floor(remainder/tick+1e-9)
-    remainder-=steps*tick
+    const steps=tickCount(dt)
+    remainder+=dt-steps*tick
     for(let i=0;i<steps;i++)sample(tick,display&&i===steps-1)
   }
   sample(0,true)
-  return {root,joints,skin,motion,wind,step,play:name=>motion.play(name)}
+  return {root,joints,skin,motion,wind,step,nextStep,play:name=>motion.play(name)}
 }

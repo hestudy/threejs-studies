@@ -65,10 +65,10 @@ function capsule(a,b,radius,radiusEnd=radius){
   let inv,A
   return {
     set(points){A=points[a];d.subVectors(points[b],A);inv=1/max(1,d.lengthSq())},
-    project(p){
+    project(p,margin=0){
       const dx=p.x-A.x,dy=p.y-A.y,dz=p.z-A.z
       const u=sat((dx*d.x+dy*d.y+dz*d.z)*inv)
-      const rad=mix(radius,radiusEnd,u)
+      const rad=mix(radius,radiusEnd,u)+margin
       v.set(dx-u*d.x,dy-u*d.y,dz-u*d.z)
       const l2=v.lengthSq()
       if(l2>=(rad+12)**2)return
@@ -162,11 +162,11 @@ function radialField(ny=28,na=72){
     },
     // Project diagonally up and out. A radial-only push would pull the
     // ribbon off its clasp when the thigh rises to nearly horizontal.
-    drapeRibbon(v){
+    drapeRibbon(v,extra=0){
       const dx=v.x-ox,dz=v.z-oz,r=sqrt(dx*dx+dz*dz)
       const a=(Math.atan2(dx,dz)+PI)*na/tau-.5,i=Math.floor(a)
       const h0=v.y-13*max(smooth((oy+65-v.y)/37),smooth((r-105)/54))
-      const margin=25-7*smooth((v.y-oy-29)/35)
+      const margin=25+extra-7*smooth((v.y-oy-29)/35)
       const need=radius(i,a-i,h0)+margin-r
       if(need<=0||r<1)return
       // The upward slope bound makes the clearance monotonically
@@ -224,12 +224,11 @@ export function mantleSolver(mantle,m){
     for(let i=0;i<=nu;i++){
       const u=2*i/nu-1,q=4.5*u,petal=abs(cos(PI*q))
       const s=u+.62*sin(tau*q)/(4.5*tau),f=abs(s)
-      const rim=f**3,side=f*f,angle=2.76*s
+      const rim=f**3,side=f*f
       const length=(light?762:694)-(light?213:222)*side-32*rim-(1-petal)*(light?57:47)
       const folds=cos(q*tau)-.21*cos(2*q*tau)+.19*cos(12*s)
-      const x0=sin(angle)*(light?77:88),z0=-cos(angle)*(light?67:79)
       const y0=843-14*side-(light?6:0)
-      columns.push({s,rim,side,length,folds,x0,y0,z0})
+      columns.push({s,rim,side,length,folds,y0})
     }
     return {light,pos,mesh,trim,columns,solve:light?response(30,.44,.74):response(21,.5,.54)}
   })
@@ -298,6 +297,7 @@ export function mantleSolver(mantle,m){
       const {free,bounce,trail,swing,pulse,pressure:ram,cross}=solve(chest,state,dt)
       if(state.display){
         const breeze=wind.layers.heavy
+        const carry=smooth(pose.slide/330)
         const drift=sat(.77*breeze.drift.x+.27*wind.gustEnergy)
         const pool=pose.fold**2
         const pressure=(1-.9*pool)*(.20*drift+.61*slip+.31*ram)
@@ -305,6 +305,7 @@ export function mantleSolver(mantle,m){
         const current=wind.time*11.5
         const amplitude=.17*(slip+.28*abs(free))+.04*breeze.waveAmp.x
         const spread=1+.115*slip+.072*free+.042*drift-.1*pool
+        const sweepBack=smooth(pose.charge/.84)
         const sway=32*swing+19*breeze.cross.x+24*cross
         for(const row of rows){
           const h=row.h
@@ -314,8 +315,10 @@ export function mantleSolver(mantle,m){
           row.load=(.21*bounce*(1-h)+.27*trail*h+.29*pulse.at(h))*(.47+.53*slip)
         }
         for(let i=0;i<=nu;i++){
-          const col=columns[i],{s,rim,side,length,folds,x0,y0,z0}=col
-          temp.set(x0,y0-729,z0).applyMatrix4(frames.chest)
+          const col=columns[i],{s,rim,side,length,folds,y0}=col
+          // Both elevated humeri draw the cape collar behind the deltoids.
+          const collar=(2.76-1.7*sweepBack)*s
+          temp.set(88*sin(collar),y0-729,-79*cos(collar)-38*sweepBack).applyMatrix4(frames.chest)
           const startX=cy*(temp.x-body.x)-sy*(temp.z-body.z)
           let pooled=0,y=temp.y,z=sy*(temp.x-body.x)+cy*(temp.z-body.z)
           const xEnd=272*sin(1.61*s)*spread
@@ -326,7 +329,9 @@ export function mantleSolver(mantle,m){
           const phase=current+3.8*s+1.6*sin(6*s)
           const bias=.093+.095*side+.024*folds+.14*pool
           const updraft=smooth((free-1.04)/.54)
-          const base=pressure+bias+free*.97+.12*updraft+breathing
+          // The forward leap carries the heavy panel aft. Let the hem
+          // lift on descent without flipping the whole mantle over the head.
+          const base=pressure+bias+free*(.97-.48*carry)+.12*updraft+breathing
           const lift=smooth((abs(s)-.1)/.7)
           const fan=.73*sin(1.56*s)
           for(let j=0;j<=nv;j++){
@@ -339,7 +344,7 @@ export function mantleSolver(mantle,m){
               const wave=amplitude*sin(phase-7.7*h)*h
               let a=mix(base+bow+load+wave+sleeve+pocket,arch,shoulder)
               a+=arm*.74*(1-smooth((h-.22)/.31))*(1-shoulder)
-              a=min(2.74,max(-.045,a))
+              a=min(2.74-1.02*carry*smooth(h/.32),max(-.045,a))
               // Leave generous vertical clearance above floor so organza lining fits cleanly underneath.
               const low=y-ds*cos(a),floor=17.5
               const next=low>floor+12?low:floor+softPositive(low-floor,12)
@@ -367,12 +372,13 @@ export function mantleSolver(mantle,m){
             contact.set(px,py,pz)
             if(contact.y<body.y+105)bodyGuard.project(contact)
             if(contact.y>body.y-80)neckGuard.project(contact)
-            if(contact.y>body.y-460&&contact.y<body.y+135){
+            if(contact.y>body.y-460&&contact.y<body.y+135+230*pose.charge){
               for(const cap of armCapsules)cap.project(contact)
               handR.project(contact)
               // When the arm rises towards the ear it can press the
               // collar back into the neck. Restore the lining allowance.
               if(contact.y>body.y-12)neckGuard.project(contact)
+              if(pose.charge>0)for(const cap of armCapsules)cap.project(contact,8*pose.charge)
             }
             for(const cap of thighCapsules)cap.project(contact)
             px=contact.x;py=contact.y;pz=contact.z
@@ -665,7 +671,7 @@ export function ribbonSolver(sash){
     base.lerpVectors(guide[i],guide[i+1],f)
     v.set(bias,0,depth).applyQuaternion(q)
     v.add(base)
-    skirtOuter.drapeRibbon(v)
+    skirtOuter.drapeRibbon(v,5*smooth(state.pose.slide/340))
     thighR.project(v)
     // Keep the ribbon between the live skirt and the passing forearm.
     const before=v.x
@@ -679,7 +685,7 @@ export function ribbonSolver(sash){
     }
     if(v.x>before){
       const bound=v.x
-      skirtOuter.drapeRibbon(v)
+      skirtOuter.drapeRibbon(v,5*smooth(state.pose.slide/340))
       v.x=max(v.x,bound)
     }
     v.y=max(83,v.y)

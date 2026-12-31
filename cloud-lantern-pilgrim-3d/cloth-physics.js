@@ -238,7 +238,10 @@ function pendulum(root,obj){
     }
     dir.applyQuaternion(q)
     if(lamp){
-      // Keep the crystal outside the crook's shaft.
+      // Under load the shortened suspension seats against the inner stop.
+      // Keep gravity on the free link, but prevent an inverted crook from
+      // flipping the crystal through the arch during a windmill.
+      dir.lerp(down,smooth(state.pose.slide/195)*.86).normalize()
       dir.x=Math.max(-.17,Math.min(.78,dir.x))
       dir.normalize()
     }
